@@ -1,0 +1,11 @@
+# Build outputs: ship them via GitHub Releases instead
+*.exe
+*.dll
+*.lib
+*.exp
+*.obj
+obj/
+vendor/liquid-glass-windows/build/
+
+# Local tooling
+.claude/

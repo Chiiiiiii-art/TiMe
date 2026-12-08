@@ -1,0 +1,1481 @@
+// TiMe: 永遠置頂、點擊穿透的正計時器 + 工時記錄。
+// 編譯: build.ps1 (使用 Windows 內建 .NET Framework csc，C# 5 語法)
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+// 介面語言：系統是中文就用繁中，其他一律英文；--lang zh|en 可覆寫
+static class Lang
+{
+    public static bool Zh = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh";
+    public static string T(string zh, string en) { return Zh ? zh : en; }
+    public static CultureInfo Culture { get { return Zh ? new CultureInfo("zh-TW") : new CultureInfo("en-US"); } }
+}
+
+class Rec
+{
+    public DateTime Start, End;
+    public long Seconds; // 實際計時秒數 (扣除暫停)
+    public string Name = "";
+
+    const string Fmt = "yyyy-MM-dd HH:mm:ss";
+    public string ToLine()
+    {
+        return Start.ToString(Fmt, CultureInfo.InvariantCulture) + "\t" + End.ToString(Fmt, CultureInfo.InvariantCulture)
+            + "\t" + Seconds + "\t" + Name.Replace("\t", " ").Replace("\r", " ").Replace("\n", " ");
+    }
+    public static Rec Parse(string line)
+    {
+        var p = line.Split('\t');
+        if (p.Length < 3) return null;
+        var r = new Rec();
+        if (!DateTime.TryParseExact(p[0], Fmt, CultureInfo.InvariantCulture, DateTimeStyles.None, out r.Start)) return null;
+        if (!DateTime.TryParseExact(p[1], Fmt, CultureInfo.InvariantCulture, DateTimeStyles.None, out r.End)) return null;
+        if (!long.TryParse(p[2], out r.Seconds)) return null;
+        r.Name = p.Length > 3 ? p[3] : "";
+        return r;
+    }
+    public static DateTime ParseTime(string s) { return DateTime.ParseExact(s, Fmt, CultureInfo.InvariantCulture); }
+    public static string FmtTime(DateTime t) { return t.ToString(Fmt, CultureInfo.InvariantCulture); }
+}
+
+static class Store
+{
+    public static string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TiMe");
+    static string LogPath { get { return Path.Combine(Dir, "log.tsv"); } }
+    static string StatePath { get { return Path.Combine(Dir, "state.tsv"); } }
+
+    public static List<Rec> Load()
+    {
+        var list = new List<Rec>();
+        if (!File.Exists(LogPath)) return list;
+        foreach (var l in File.ReadAllLines(LogPath, Encoding.UTF8)) { var r = Rec.Parse(l); if (r != null) list.Add(r); }
+        return list;
+    }
+    public static void Save(List<Rec> list)
+    {
+        Directory.CreateDirectory(Dir);
+        var lines = new List<string>();
+        foreach (var r in list) lines.Add(r.ToLine());
+        // 先寫暫存檔再換名，避免當機時毀掉記錄
+        string tmp = LogPath + ".tmp";
+        File.WriteAllLines(tmp, lines, Encoding.UTF8);
+        if (File.Exists(LogPath)) File.Replace(tmp, LogPath, null); else File.Move(tmp, LogPath);
+    }
+    // 執行中狀態: 首次開始時間 \t 已累積秒數 \t 本段開始(空=暫停中) \t 名稱
+    public static void SaveState(Timer2 t)
+    {
+        Directory.CreateDirectory(Dir);
+        if (!t.Active) { if (File.Exists(StatePath)) File.Delete(StatePath); return; }
+        File.WriteAllText(StatePath, Rec.FmtTime(t.FirstStart) + "\t" + t.Accum + "\t"
+            + (t.SegStart.HasValue ? Rec.FmtTime(t.SegStart.Value) : "") + "\t" + t.Name, Encoding.UTF8);
+    }
+    public static void LoadState(Timer2 t)
+    {
+        try
+        {
+            if (!File.Exists(StatePath)) return;
+            var p = File.ReadAllText(StatePath, Encoding.UTF8).Split('\t');
+            t.FirstStart = Rec.ParseTime(p[0]);
+            t.Accum = long.Parse(p[1]);
+            t.SegStart = p[2] == "" ? (DateTime?)null : Rec.ParseTime(p[2]);
+            t.Name = p.Length > 3 ? p[3] : "";
+            t.Active = true;
+        }
+        catch { } // 狀態檔壞掉就當沒在計時
+    }
+}
+
+class Timer2
+{
+    public bool Active;
+    public DateTime FirstStart;
+    public long Accum;
+    public DateTime? SegStart;
+    public string Name = "";
+    public bool Paused { get { return Active && !SegStart.HasValue; } }
+
+    public long Elapsed(DateTime now)
+    {
+        if (!Active) return 0;
+        return Accum + (SegStart.HasValue ? (long)(now - SegStart.Value).TotalSeconds : 0);
+    }
+    public void Start(DateTime now, string name) { Active = true; FirstStart = now; Accum = 0; SegStart = now; Name = name ?? ""; }
+    public void Reset(DateTime now) { FirstStart = now; Accum = 0; if (SegStart.HasValue) SegStart = now; }
+    public void Pause(DateTime now) { if (SegStart.HasValue) { Accum = Elapsed(now); SegStart = null; } }
+    public void Resume(DateTime now) { if (Active && !SegStart.HasValue) SegStart = now; }
+    public Rec Stop(DateTime now)
+    {
+        var r = new Rec { Start = FirstStart, End = now, Seconds = Elapsed(now), Name = Name };
+        Active = false; SegStart = null; Accum = 0; Name = "";
+        return r;
+    }
+    public static string Hm(long s) { return (s / 3600) + ":" + (s / 60 % 60).ToString("00"); }
+}
+
+// 毛玻璃膠囊：平常只顯示時間；滑鼠移上去才展開按鈕。拖曳本體可移動，位置會記住。
+class Pill : Form
+{
+    [StructLayout(LayoutKind.Sequential)] struct AccentPolicy { public int State, Flags, Gradient, Anim; }
+    [StructLayout(LayoutKind.Sequential)] struct WinCompData { public int Attr; public IntPtr Data; public int Size; }
+    [DllImport("user32.dll")] static extern int SetWindowCompositionAttribute(IntPtr h, ref WinCompData d);
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int v, int size);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
+    const int WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x8000000, WS_EX_TOPMOST = 0x8;
+
+    // Kind: 0 一般、1 主要動作（藍色玻璃）、2 破壞性動作（hover 變紅）
+    public class Btn { public string Glyph, Tip; public Action Do; public Rectangle R; public int Kind; public float H; } // H：hover 淡入程度
+    public List<Btn> Buttons = new List<Btn>();
+    public Color Dot = Color.Gray;
+    bool hover;
+    // 展開程度 0~1，用彈簧動畫：寬度、秒數、按鈕跟著同一個值一起動，展開微微回彈、收合不回彈
+    float reveal, vel; double lastT; System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+    System.Windows.Forms.Timer anim = new System.Windows.Forms.Timer { Interval = 10 };
+    public bool Hover
+    {
+        get { return hover; }
+        set { if (hover == value) return; hover = value; if (!anim.Enabled) lastT = clock.Elapsed.TotalSeconds; anim.Start(); }
+    }
+    float R01 { get { return Math.Max(0f, Math.Min(1f, reveal)); } }
+    public long Seconds; // 由 App 每秒更新
+    string Hm { get { return Timer2.Hm(Seconds); } }
+    void Step()
+    {
+        double now = clock.Elapsed.TotalSeconds; float dt = (float)Math.Min(0.05, now - lastT); lastT = now;
+        float target = hover ? 1f : 0f, k = 300f, c = 2f * (float)Math.Sqrt(k) * (hover ? 0.72f : 1f);
+        for (int i = 0; i < 4; i++) { float h = dt / 4; vel += (k * (target - reveal) - c * vel) * h; reveal += vel * h; }
+        if (Math.Abs(target - reveal) < 0.002f && Math.Abs(vel) < 0.02f) { reveal = target; vel = 0; anim.Stop(); }
+        Layout2();
+    }
+    // 背景偏暗時字轉白（0 = 深色字、1 = 白字），平滑過渡
+    float dark, darkTarget; int lumaN;
+    static readonly Color Ink = Color.FromArgb(29, 29, 31);
+    void SampleLuma()
+    {
+        int w = Width - 2 * M, h = Height - 2 * M; if (w < 8 || h < 8) return;
+        try
+        {
+            // 膠囊不會被擷取，所以這裡拿到的就是它背後的畫面
+            using (var b = new Bitmap(w, h, PixelFormat.Format32bppRgb))
+            {
+                using (var g = Graphics.FromImage(b)) g.CopyFromScreen(Left + M, Top + M, 0, 0, b.Size);
+                var d = b.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+                var px = new int[d.Stride / 4 * h]; Marshal.Copy(d.Scan0, px, 0, px.Length); b.UnlockBits(d);
+                double sum = 0; int n = 0;
+                for (int i = 0; i < px.Length; i += 3) { int v = px[i]; sum += 0.2126 * ((v >> 16) & 255) + 0.7152 * ((v >> 8) & 255) + 0.0722 * (v & 255); n++; }
+                double avg = sum / n / 255;
+                if (avg < 0.42) darkTarget = 1; else if (avg > 0.58) darkTarget = 0; // 中間帶不切換，避免閃爍
+            }
+        }
+        catch { }
+    }
+    Btn pressed;
+    static readonly Color Accent = Color.FromArgb(0, 122, 255), Destructive = Color.FromArgb(255, 59, 48);
+    public Action DoubleClickAction, OnMoved;
+    Btn hot;
+    Point downAt; bool dragging, down;
+    ToolTip tip = new ToolTip();
+
+    float zoom = 1f;
+    public float Zoom { get { return zoom; } }
+    Font TimeFont, IconFont;
+    public static readonly string IconFamily = PickIconFamily();
+    static string PickIconFamily()
+    {
+        // Win11 有 Segoe Fluent Icons，Win10 退回 MDL2
+        foreach (FontFamily f in FontFamily.Families) if (f.Name == "Segoe Fluent Icons") return f.Name;
+        return "Segoe MDL2 Assets";
+    }
+    static bool HasFamily(string n) { foreach (FontFamily f in FontFamily.Families) if (f.Name == n) return true; return false; }
+    public static float Dpi = 1f; // 系統 DPI 縮放（程式是 DPI aware，玻璃才會以實際像素清晰繪製）
+    int S(float v) { return (int)Math.Round(v * Zoom * Dpi); }
+
+    // ---- 擬態玻璃（tiglass.dll：DirectComposition 透明視窗 + Desktop Duplication 背景）----
+    // DLL 不在、GPU 不支援時退回毛玻璃畫法
+    [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr h, uint a);
+    public const float GlassDispersion = 0.35f, GlassTint = 0.22f, ShapeDispersion = 0.2f; // 示範影片也用這組
+    LiquidGlass.Host glass;
+    LiquidGlass.Material mat; LiquidGlass.Shape shapeDefault;
+    Bitmap over; bool overDirty = true; Point lastPointer; bool glassFailed;
+    System.Windows.Forms.Timer frame = new System.Windows.Forms.Timer { Interval = 16 }; // 60fps：高光跟手
+    static readonly bool GlassAvailable = File.Exists(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "tiglass.dll"));
+    bool WantGlass { get { return GlassAvailable && !glassFailed; } }
+    int M { get { return glass != null ? S(12) : 0; } } // 玻璃外留邊給陰影（透明）
+    public bool IsGlass { get { return glass != null; } }
+
+    void InitGlass()
+    {
+        if (!WantGlass) return;
+        try
+        {
+            // 不出現在螢幕擷取裡：玻璃取背景時才不會看到自己
+            if (!SetWindowDisplayAffinity(Handle, 0x11)) throw new InvalidOperationException("SetWindowDisplayAffinity");
+            glass = new LiquidGlass.Host(Handle);
+            LiquidGlass.Host.Defaults(out shapeDefault, out mat);
+            mat.Dispersion = GlassDispersion; // 邊緣彩虹色散
+            mat.Tint = GlassTint;             // 淺色玻璃，透出背景
+            mat.Specular = 1.25f;
+            frame.Tick += delegate { RenderGlass(false); };
+            frame.Start();
+            Log("glass ok");
+        }
+        catch (Exception ex)
+        {
+            if (glass != null) glass.Dispose();
+            glass = null; glassFailed = true; Log("glass off: " + ex.Message);
+            // 透明視窗樣式在沒有玻璃時會整個看不見：重建成一般視窗
+            BeginInvoke(new Action(RecreateHandle));
+        }
+    }
+
+    static void Log(string s) { try { Directory.CreateDirectory(Store.Dir); File.WriteAllText(Path.Combine(Store.Dir, "glass.log"), DateTime.Now.ToString("s") + " " + s); } catch { } }
+
+    void RenderGlass(bool force)
+    {
+        if (glass == null || Width < 4 || Height < 4) return;
+        if (lumaN++ % 20 == 0) SampleLuma();
+        foreach (var b in Buttons) { float tg = b == hot ? 1f : 0f; if (b.H != tg) { b.H += (tg - b.H) * 0.45f; if (Math.Abs(tg - b.H) < 0.02f) b.H = tg; overDirty = true; } } // 約 80ms 淡入
+        if (dark != darkTarget) { dark += (darkTarget - dark) * 0.12f; if (Math.Abs(darkTarget - dark) < 0.004f) dark = darkTarget; overDirty = true; }
+        if (overDirty || over == null || over.Size != Size)
+        {
+            if (over == null || over.Size != Size) { if (over != null) over.Dispose(); over = new Bitmap(Width, Height, PixelFormat.Format32bppPArgb); }
+            using (var g = Graphics.FromImage(over)) { g.Clear(Color.Transparent); DrawContent(g); }
+            var od = over.LockBits(new Rectangle(Point.Empty, Size), ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+            try { glass.SetOverlay(od.Scan0, od.Width, od.Height, od.Stride); } finally { over.UnlockBits(od); }
+            overDirty = false; force = true;
+        }
+        var p = PointToClient(Cursor.Position);
+        if (p != lastPointer && hover) force = true; // 高光跟著游標
+        lastPointer = p;
+        var s = shapeDefault;
+        float sw = Width - 2 * M, sh = Height - 2 * M;
+        s.X = Width / 2f; s.Y = Height / 2f; s.HalfWidth = sw / 2; s.HalfHeight = sh / 2; s.Radius = sh / 2;
+        s.Polarity = -1f + 2f * dark; // -1 淺色玻璃配深色字，+1 深色玻璃配白字
+        s.Dispersion = ShapeDispersion;
+        s.Press = hover ? 0.6f : 0f;
+        mat.PointerX = p.X; mat.PointerY = p.Y;
+        try { glass.Frame(new[] { s }, ref mat, 0.18f, Dpi, force || anim.Enabled); }
+        catch (Exception ex) { Log("frame: " + ex.Message); }
+    }
+    static float Ease(float x) { return 1 - (1 - x) * (1 - x) * (1 - x); } // ease-out cubic
+    // 新左邊界，使 cursor 在新寬度中的相對位置與舊的一樣
+    public static int AnchorAt(int cursor, int oldStart, int oldSize, int newSize)
+    {
+        return cursor - (int)Math.Round((cursor - oldStart) * (double)newSize / Math.Max(1, oldSize));
+    }
+    public void SetZoom(float z)
+    {
+        zoom = Math.Max(0.6f, Math.Min(3f, z));
+        if (TimeFont != null) { TimeFont.Dispose(); IconFont.Dispose(); }
+        TimeFont = HasFamily("Segoe UI Variable Display Semibold") ? new Font("Segoe UI Variable Display Semibold", 13f * Zoom)
+                 : new Font("Segoe UI", 13f * Zoom, FontStyle.Bold);
+        IconFont = new Font(IconFamily, 10.5f * Zoom);
+        Layout2(); KeepOnScreen();
+    }
+
+    public Pill()
+    {
+        FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true;
+        StartPosition = FormStartPosition.Manual; BackColor = Color.Black; DoubleBuffered = true;
+        Size = new Size(96, 36);
+        anim.Tick += delegate { Step(); };
+    }
+    protected override CreateParams CreateParams
+    {
+        get { var cp = base.CreateParams; cp.ExStyle |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | (WantGlass ? 0x00200000 : 0); return cp; } // 0x00200000 = WS_EX_NOREDIRECTIONBITMAP
+    }
+    protected override bool ShowWithoutActivation { get { return true; } }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        InitGlass();
+        if (glass == null && !WantGlass) { int round = 2; DwmSetWindowAttribute(Handle, 33, ref round, 4); SetAcrylic(false); } // 退回毛玻璃
+        Layout2();
+    }
+    protected override void OnPaintBackground(PaintEventArgs e) { if (glass == null) base.OnPaintBackground(e); }
+    protected override void OnLocationChanged(EventArgs e) { base.OnLocationChanged(e); RenderGlass(true); }
+    // 毛玻璃底色：平常較淡、hover 較實，達到「不礙眼但要看時看得清」
+    public void SetAcrylic(bool strong)
+    {
+        if (glass != null) return;
+        var ap = new AccentPolicy { State = 4, Flags = 2, Gradient = strong ? unchecked((int)0xB0F6F6F8) : 0x60F6F6F8 };
+        int sz = Marshal.SizeOf(ap); IntPtr p = Marshal.AllocHGlobal(sz);
+        try { Marshal.StructureToPtr(ap, p, false); var d = new WinCompData { Attr = 19, Data = p, Size = sz }; SetWindowCompositionAttribute(Handle, ref d); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+    public void ReassertTopmost() { SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010); }
+
+    // 時間欄寬以「數字全換成 0」來量，按鈕位置才不會隨秒數抖動
+    int TimeWidth(string text) { return TextRenderer.MeasureText(System.Text.RegularExpressions.Regex.Replace(text, "[0-9]", "0"), TimeFont).Width; }
+    int WidthFor(bool hover, int buttons, string text) { return S(26) + TimeWidth(text) + (hover ? S(6) + buttons * S(30) : 0) + S(12) + 2 * M; }
+    // 展開後最寬的寬度：貼邊時預留這麼多空間，展開才能永遠往右長
+    public int MaxWidth { get { return WidthFor(true, 5, "00:00:00"); } }
+
+    // 左邊永遠不動，控制按鈕一律從右邊長出來，時間不會跳
+    public void Layout2()
+    {
+        if (TimeFont == null) return;
+        int h = S(36) + 2 * M, bw = S(30);
+        string full = Hm + ":00"; // 展開時多出秒數
+        int x = M + S(26) + TimeWidth(full) + S(6);
+        foreach (var b in Buttons) { b.R = new Rectangle(x, M + S(4), bw - S(2), S(36) - S(8)); x += bw; }
+        overDirty = true;
+        int wc = WidthFor(false, 0, Hm), we = WidthFor(true, Buttons.Count, full);
+        int w = wc + (int)Math.Round((we - wc) * reveal); // reveal 可略超過 1：回彈
+        if (w != Width || h != Height) SetBounds(Left, Top, w, h);
+        Invalidate();
+    }
+
+    static GraphicsPath RoundRect(RectangleF r, float rad)
+    {
+        var p = new GraphicsPath(); float d = rad * 2;
+        p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure(); return p;
+    }
+
+    // Ctrl + 滾輪 調整大小
+    public Action OnZoomed;
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        if ((ModifierKeys & Keys.Control) == 0) return;
+        // 以游標為中心縮放：游標下的點留在游標下，滾輪才不會掉到底下的網頁去
+        var c = Cursor.Position; int oldL = Left, oldT = Top, oldW = Width, oldH = Height;
+        SetZoom(Zoom + (e.Delta > 0 ? 0.1f : -0.1f));
+        Location = new Point(AnchorAt(c.X, oldL, oldW, Width), AnchorAt(c.Y, oldT, oldH, Height));
+        KeepOnScreen();
+        if (OnZoomed != null) OnZoomed();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        if (TimeFont == null) return;
+        if (glass != null) { overDirty = true; RenderGlass(true); return; }
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        // 玻璃邊緣的高光：上緣亮、下緣暗，模擬光線打在玻璃上
+        using (var path = RoundRect(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), S(8)))
+        using (var rim = new LinearGradientBrush(new Rectangle(0, 0, Width, Height), Color.FromArgb(hover ? 110 : 70, 255, 255, 255), Color.FromArgb(18, 255, 255, 255), 90f))
+        using (var pen = new Pen(rim, 1f)) g.DrawPath(pen, path);
+        DrawContent(g);
+    }
+
+    // 時間、狀態點、按鈕：毛玻璃模式直接畫在視窗上；擬態玻璃模式畫成疊在玻璃上的透明圖層
+    void DrawContent(Graphics g)
+    {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        float r = R01;
+        Color ink = Theme.Mix(Ink, Color.White, dark);
+        int alpha = 215 + (int)(40 * r);
+        // 內容裁在膠囊內：收合時一起被「吸」回去，不會一顆顆消失
+        using (var clip = Theme.RoundRect(new RectangleF(M, M, Width - 2 * M, Height - 2 * M), (Height - 2 * M) / 2f)) g.SetClip(clip);
+        using (var br = new SolidBrush(Color.FromArgb(alpha, Dot))) g.FillEllipse(br, M + S(12), Height / 2 - S(4), S(8), S(8));
+        var sf = (StringFormat)StringFormat.GenericTypographic.Clone();
+        sf.LineAlignment = StringAlignment.Center; sf.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces;
+        float tx = M + S(27);
+        using (var br = new SolidBrush(Color.FromArgb(alpha, ink))) g.DrawString(Hm, TimeFont, br, new RectangleF(tx, 0, S(300), Height), sf);
+        if (r > 0) // 秒數跟著展開淡入
+        {
+            float hw = g.MeasureString(Hm, TimeFont, PointF.Empty, sf).Width;
+            using (var br = new SolidBrush(Color.FromArgb((int)(alpha * r), ink)))
+                g.DrawString(":" + (Seconds % 60).ToString("00"), TimeFont, br, new RectangleF(tx + hw, 0, S(100), Height), sf);
+        }
+        float ba = Math.Max(0f, Math.Min(1f, (r - 0.3f) / 0.7f)); // 按鈕晚出現、早消失
+        if (ba <= 0) { g.ResetClip(); return; }
+        int a = (int)(255 * ba);
+        // 深色背景用較亮的藍與紅，才看得清楚
+        Color acc = Theme.Mix(Accent, Color.FromArgb(100, 175, 255), dark), red = Theme.Mix(Destructive, Color.FromArgb(255, 120, 112), dark);
+        float cy = M + (Height - 2 * M) / 2f;
+        foreach (var b in Buttons)
+        {
+            float d = (Math.Min(b.R.Width, b.R.Height) - S(2)) * (0.75f + 0.25f * ba); // 從小長大
+            float cx = b.R.X + b.R.Width / 2f;
+            if (b == pressed && b == hot) d -= S(3); // 按下時微縮，像真實按鈕
+            float h = glass != null ? b.H : (b == hot ? 1f : 0f);
+            Color tint = b.Kind == 1 ? acc : b.Kind == 2 ? red : ink;
+            if (h > 0.01f) // hover：淡淡的圓底，主要／破壞性動作帶自己的顏色
+            {
+                Color hb = b.Kind == 0 ? Theme.Mix(Color.Black, Color.White, dark) : tint;
+                using (var br = new SolidBrush(Color.FromArgb((int)((b.Kind == 0 ? 20 + 26 * dark : 40 + 20 * dark) * h * ba), hb))) g.FillEllipse(br, cx - d / 2, cy - d / 2, d, d);
+            }
+            Color fg = b.Kind == 2 ? Theme.Mix(ink, red, h) : tint; // 捨棄平常跟其他鈕一樣，指到才轉紅
+            DrawIcon(g, b.Glyph, cx, cy, S(12.5f) * (0.75f + 0.25f * ba), Color.FromArgb(a, fg));
+        }
+        g.ResetClip();
+    }
+
+    // 向量圖示（SF Symbols 風格），以 (cx, cy) 為中心、s 為大小，保證置中
+    public static void DrawIcon(Graphics g, string k, float cx, float cy, float s, Color col)
+    {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var pen = new Pen(col, Math.Max(1.3f, s * 0.13f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+        using (var br = new SolidBrush(col))
+        {
+            float h = s / 2;
+            switch (k)
+            {
+                case "play":
+                    { var p = new[] { new PointF(cx - h * 0.62f, cy - h * 0.8f), new PointF(cx - h * 0.62f, cy + h * 0.8f), new PointF(cx + h * 0.82f, cy) }; g.FillPolygon(br, p); g.DrawPolygon(pen, p); break; }
+                case "pause":
+                    Theme.Fill(g, new RectangleF(cx - h * 0.66f, cy - h * 0.82f, h * 0.48f, h * 1.64f), h * 0.16f, col);
+                    Theme.Fill(g, new RectangleF(cx + h * 0.18f, cy - h * 0.82f, h * 0.48f, h * 1.64f), h * 0.16f, col); break;
+                case "reset":
+                    {
+                        float r = h * 0.82f; g.DrawArc(pen, cx - r, cy - r, 2 * r, 2 * r, -50, -270); // 逆時針箭頭
+                        double t = -50 * Math.PI / 180; var e = new PointF(cx + r * (float)Math.Cos(t), cy + r * (float)Math.Sin(t));
+                        var dir = new PointF((float)Math.Sin(t), -(float)Math.Cos(t)); var per = new PointF(-dir.Y, dir.X);
+                        float L = h * 0.62f;
+                        g.FillPolygon(br, new[] { new PointF(e.X + dir.X * L * 0.9f, e.Y + dir.Y * L * 0.9f), new PointF(e.X + per.X * L * 0.7f - dir.X * L * 0.2f, e.Y + per.Y * L * 0.7f - dir.Y * L * 0.2f), new PointF(e.X - per.X * L * 0.7f - dir.X * L * 0.2f, e.Y - per.Y * L * 0.7f - dir.Y * L * 0.2f) });
+                        break;
+                    }
+                case "check": g.DrawLines(pen, new[] { new PointF(cx - h * 0.78f, cy + h * 0.02f), new PointF(cx - h * 0.22f, cy + h * 0.6f), new PointF(cx + h * 0.82f, cy - h * 0.62f) }); break;
+                case "x": g.DrawLine(pen, cx - h * 0.62f, cy - h * 0.62f, cx + h * 0.62f, cy + h * 0.62f); g.DrawLine(pen, cx + h * 0.62f, cy - h * 0.62f, cx - h * 0.62f, cy + h * 0.62f); break;
+                case "more": for (int i = -1; i <= 1; i++) g.FillEllipse(br, cx + i * h * 0.72f - h * 0.19f, cy - h * 0.19f, h * 0.38f, h * 0.38f); break;
+                case "plus": g.DrawLine(pen, cx - h * 0.8f, cy, cx + h * 0.8f, cy); g.DrawLine(pen, cx, cy - h * 0.8f, cx, cy + h * 0.8f); break;
+                case "share":
+                    g.DrawLines(pen, new[] { new PointF(cx - h * 0.62f, cy - h * 0.1f), new PointF(cx - h * 0.62f, cy + h * 0.86f), new PointF(cx + h * 0.62f, cy + h * 0.86f), new PointF(cx + h * 0.62f, cy - h * 0.1f) });
+                    g.DrawLine(pen, cx, cy + h * 0.3f, cx, cy - h * 0.9f);
+                    g.DrawLines(pen, new[] { new PointF(cx - h * 0.36f, cy - h * 0.54f), new PointF(cx, cy - h * 0.9f), new PointF(cx + h * 0.36f, cy - h * 0.54f) }); break;
+            }
+        }
+    }
+
+    // 離屏預覽（--render 用）：不用顯示在螢幕上就能檢查置中與配色
+    public Bitmap Preview(float rev, float dk, Color bg, int hotIndex)
+    {
+        reveal = rev; dark = dk; hover = rev > 0; hot = hotIndex >= 0 ? Buttons[hotIndex] : null; Layout2();
+        foreach (var b in Buttons) b.H = b == hot ? 1 : 0;
+        var bmp = new Bitmap(Width + 20, Height + 20);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.Clear(bg); g.TranslateTransform(10, 10); g.SmoothingMode = SmoothingMode.AntiAlias;
+            Theme.Fill(g, new RectangleF(0, 0, Width, Height), Height / 2f, Color.FromArgb(70, dk > 0.5f ? Color.Black : Color.White));
+            DrawContent(g);
+        }
+        return bmp;
+    }
+
+    // 宣傳影片（--demo 用）：直接設定動畫狀態，畫出文字圖層
+    public void DemoState(float rev, float dk, int hotIndex)
+    {
+        reveal = rev; dark = dk; hover = rev > 0.5f; hot = hotIndex >= 0 ? Buttons[hotIndex] : null; Layout2();
+    }
+    public void DrawOverlay(Graphics g) { DrawContent(g); }
+
+    Btn HitBtn(Point p) { if (reveal < 0.9f) return null; foreach (var b in Buttons) if (b.R.Contains(p)) return b; return null; }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) return;
+        down = true; dragging = false; downAt = e.Location;
+        pressed = HitBtn(e.Location); Invalidate();
+    }
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        if (down && !dragging && (Math.Abs(e.X - downAt.X) > 3 || Math.Abs(e.Y - downAt.Y) > 3) && HitBtn(downAt) == null) dragging = true;
+        if (dragging) { Location = new Point(Cursor.Position.X - downAt.X, Cursor.Position.Y - downAt.Y); return; }
+        var h = HitBtn(e.Location);
+        if (h != hot) { hot = h; tip.SetToolTip(this, h == null ? "" : h.Tip); if (glass != null) RenderGlass(true); else Invalidate(); } // 直接重畫，hover 不延遲
+    }
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left || !down) return;
+        down = false; pressed = null; Invalidate();
+        if (dragging) { dragging = false; KeepOnScreen(); if (OnMoved != null) OnMoved(); return; }
+        var b = HitBtn(e.Location);
+        if (b != null && b == HitBtn(downAt)) b.Do();
+    }
+    protected override void OnMouseDoubleClick(MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Left && HitBtn(e.Location) == null && DoubleClickAction != null) DoubleClickAction();
+    }
+
+    public void KeepOnScreen()
+    {
+        var scr = Screen.FromPoint(new Point(Left + Width / 2, Top + Height / 2)).WorkingArea;
+        Location = new Point(Math.Max(scr.Left, Math.Min(Left, scr.Right - MaxWidth)), Math.Max(scr.Top, Math.Min(Top, scr.Bottom - Height)));
+    }
+}
+
+// 淺色 Apple 風格：圓角按鈕、圓角輸入框、無標題列的對話框。按鈕用具體動詞（不用「是/否」），取消在左、動作在右
+static class Theme
+{
+    public static readonly Color Bg = Color.FromArgb(242, 242, 247), Card = Color.White, Field = Color.FromArgb(229, 229, 234), Line = Color.FromArgb(226, 226, 230);
+    public static readonly Color Text = Color.FromArgb(29, 29, 31), Secondary = Color.FromArgb(110, 110, 115), Tertiary = Color.FromArgb(165, 165, 170);
+    public static readonly Color Accent = Color.FromArgb(0, 122, 255), Destructive = Color.FromArgb(255, 59, 48), Running = Color.FromArgb(52, 199, 89), SelBg = Color.FromArgb(222, 235, 255);
+    public static readonly Color Control = Color.FromArgb(232, 232, 237);
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int v, int size);
+    public static Font UI(float size, FontStyle st = FontStyle.Regular) { return new Font("Microsoft JhengHei UI", size, st); }
+    public static void Round(IntPtr h) { int r = 2; DwmSetWindowAttribute(h, 33, ref r, 4); }
+    // Win11：淺色標題列 + 圓角
+    public static void Apply(Form f)
+    {
+        f.BackColor = Bg; f.ForeColor = Text; f.Font = UI(10f); f.ShowIcon = false;
+        f.HandleCreated += delegate { int on = 0; DwmSetWindowAttribute(f.Handle, 20, ref on, 4); Round(f.Handle); };
+    }
+    // 版面是以 96 DPI 寫的像素，依系統縮放放大（字型以點為單位會自動放大）
+    public static void Fit(Form f) { if (Pill.Dpi != 1f) f.Scale(new SizeF(Pill.Dpi, Pill.Dpi)); }
+    // 0 一般、1 主要、2 破壞性、3 小標籤、4 圓形圖示鈕（icon 為 Pill.DrawIcon 名稱）
+    public static RoundBtn Btn(string text, int kind)
+    {
+        return new RoundBtn { Text = text, Kind = kind, Width = kind == 4 ? 32 : 96, Height = kind == 3 ? 26 : 32, Font = UI(kind == 3 ? 9f : 10f, kind == 1 ? FontStyle.Bold : FontStyle.Regular) };
+    }
+    public static RoundBtn Icon(string icon, string tip, ToolTip tt) { var b = Btn("", 4); b.Icon = icon; b.AccessibleName = tip; tt.SetToolTip(b, tip); return b; }
+    public static int Fit(RoundBtn b) { b.Width = TextRenderer.MeasureText(b.Text, b.Font).Width + 28; return b.Width; } // 寬度跟著文字
+    public static GraphicsPath RoundRect(RectangleF r, float rad)
+    {
+        var p = new GraphicsPath(); float d = Math.Max(1f, Math.Min(rad * 2, Math.Min(r.Width, r.Height)));
+        p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure(); return p;
+    }
+    public static Color Mix(Color a, Color b, float t)
+    {
+        t = Math.Max(0f, Math.Min(1f, t));
+        return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+    }
+    public static void Fill(Graphics g, RectangleF r, float rad, Color c) { using (var p = RoundRect(r, rad)) using (var b = new SolidBrush(c)) g.FillPath(b, p); }
+    public const TextFormatFlags Center = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+}
+
+class RoundBtn : Button
+{
+    public int Kind; public string Icon; bool over, down;
+    public RoundBtn()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        FlatStyle = FlatStyle.Flat; FlatAppearance.BorderSize = 0; Cursor = Cursors.Hand;
+    }
+    protected override void OnMouseEnter(EventArgs e) { over = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { over = down = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnMouseDown(MouseEventArgs e) { down = true; Invalidate(); base.OnMouseDown(e); }
+    protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
+    protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+    protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+    protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.Clear(Parent != null ? Parent.BackColor : Theme.Bg); g.SmoothingMode = SmoothingMode.AntiAlias;
+        var r = new RectangleF(1, 1, Width - 2, Height - 2);
+        float rad = Kind == 3 || Kind == 4 ? r.Height / 2 : 8 * Pill.Dpi;
+        Color bg = Kind == 1 ? Theme.Accent : Kind == 3 ? Color.White : Theme.Control;
+        if (!Enabled) bg = Theme.Mix(bg, Theme.Bg, 0.5f);
+        else if (down) bg = Theme.Mix(bg, Color.Black, 0.14f); else if (over) bg = Theme.Mix(bg, Color.Black, 0.06f);
+        Theme.Fill(g, r, rad, bg);
+        if (Kind == 3) using (var p = Theme.RoundRect(r, rad)) using (var pen = new Pen(Theme.Line)) g.DrawPath(pen, p);
+        if (Focused && ShowFocusCues) using (var p = Theme.RoundRect(new RectangleF(1, 1, Width - 2, Height - 2), rad)) using (var pen = new Pen(Color.FromArgb(150, Theme.Accent), 2f)) g.DrawPath(pen, p);
+        Color fg = !Enabled ? Theme.Tertiary : Kind == 1 ? Color.White : Kind == 2 ? Theme.Destructive : Theme.Text;
+        if (Kind == 4) Pill.DrawIcon(g, Icon, Width / 2f, Height / 2f, Height * 0.4f, fg);
+        else TextRenderer.DrawText(g, Text, Font, new Rectangle(0, 0, Width, Height), fg, Theme.Center | TextFormatFlags.EndEllipsis);
+    }
+}
+
+// 圓角輸入框：外框是畫的，裡面放一個無邊框 TextBox；可加提示文字（placeholder）
+class RoundField : Panel
+{
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, string l);
+    public TextBox Box = new TextBox { BorderStyle = BorderStyle.None, BackColor = Color.White, ForeColor = Theme.Text };
+    public string Placeholder;
+    public RoundField()
+    {
+        DoubleBuffered = true; Controls.Add(Box); Cursor = Cursors.IBeam;
+        Box.GotFocus += delegate { Invalidate(); }; Box.LostFocus += delegate { Invalidate(); };
+        Box.HandleCreated += delegate { if (Placeholder != null) SendMessage(Box.Handle, 0x1501, (IntPtr)1, Placeholder); }; // EM_SETCUEBANNER
+        Click += delegate { Box.Focus(); };
+    }
+    protected override void OnFontChanged(EventArgs e) { Box.Font = Font; base.OnFontChanged(e); }
+    protected override void OnResize(EventArgs e) { int p = (int)(10 * Pill.Dpi); Box.SetBounds(p, (Height - Box.Height) / 2, Width - 2 * p, Box.Height); base.OnResize(e); }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.Clear(Parent != null ? Parent.BackColor : Theme.Bg); g.SmoothingMode = SmoothingMode.AntiAlias;
+        var r = new RectangleF(1, 1, Width - 2, Height - 2); float rad = 8 * Pill.Dpi;
+        Theme.Fill(g, r, rad, Color.White);
+        bool f = Box.Focused;
+        using (var p = Theme.RoundRect(r, rad)) using (var pen = new Pen(f ? Theme.Accent : Theme.Line, f ? 2f : 1f)) g.DrawPath(pen, p);
+    }
+}
+
+// 無標題列的圓角視窗（保留系統陰影），拖空白處可移動
+class Sheet : Form
+{
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
+    [StructLayout(LayoutKind.Sequential)] struct Margins { public int L, R, T, B; }
+    [DllImport("dwmapi.dll")] static extern int DwmExtendFrameIntoClientArea(IntPtr h, ref Margins m);
+    public Sheet()
+    {
+        FormBorderStyle = FormBorderStyle.FixedDialog; ControlBox = false; MaximizeBox = false; MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen; ShowInTaskbar = false; TopMost = true; Text = "TiMe";
+        Theme.Apply(this); BackColor = Color.FromArgb(248, 248, 250);
+    }
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        var m = new Margins { T = 1 }; DwmExtendFrameIntoClientArea(Handle, ref m); // 留住陰影
+        SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020);
+    }
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x83 && m.WParam != IntPtr.Zero) { m.Result = IntPtr.Zero; return; } // WM_NCCALCSIZE：整個視窗都是內容
+        base.WndProc(ref m);
+        if (m.Msg == 0x84 && m.Result == (IntPtr)1) m.Result = (IntPtr)2; // 空白處當標題列拖
+    }
+    public Label Add(string text, float size, FontStyle st, Color c, int x, int y, int w, int h)
+    {
+        var l = new Label { Text = text, Font = Theme.UI(size, st), ForeColor = c, Left = x, Top = y, Width = w, Height = h, BackColor = Color.Transparent, UseMnemonic = false };
+        Controls.Add(l); return l;
+    }
+    // 右下角「取消／動作」一組按鈕，回傳底部 y
+    public RoundBtn Buttons(string action, int kind, int y, int W, int P)
+    {
+        var ok = Theme.Btn(action, kind); var no = Theme.Btn(Lang.T("取消", "Cancel"), 0);
+        ok.Width = no.Width = Math.Max(88, Math.Max(TextRenderer.MeasureText(action, ok.Font).Width + 32, 88));
+        ok.Top = no.Top = y; ok.Left = W - P - ok.Width; no.Left = ok.Left - no.Width - 10;
+        ok.DialogResult = DialogResult.OK; no.DialogResult = DialogResult.Cancel;
+        Controls.Add(ok); Controls.Add(no); AcceptButton = ok; CancelButton = no;
+        Size = new Size(W, y + 32 + P);
+        return no;
+    }
+}
+
+static class Ask
+{
+    public static List<string> Recent; // 新計時對話框底下的「最近使用」
+    // 回傳使用者輸入（有 input 時）或 "" 表示確認；取消回傳 null。message 在有 input 時當作輸入框提示文字
+    public static string Show(string title, string message, string action, int kind, string input)
+    {
+        TextBox box;
+        using (var f = Build(title, message, action, kind, input, out box))
+        {
+            if (f.ShowDialog() != DialogResult.OK) return null;
+            return box != null ? box.Text.Trim() : "";
+        }
+    }
+    public static Form Build(string title, string message, string action, int kind, string input, out TextBox box)
+    {
+        const int W = 360, P = 24;
+        var f = new Sheet();
+        f.Add(title, 13f, FontStyle.Bold, Theme.Text, P, 22, W - 2 * P, 28);
+        int y = 56;
+        box = null;
+        if (input == null && message != "") { f.Add(message, 10f, FontStyle.Regular, Theme.Secondary, P, y, W - 2 * P, 42); y += 50; }
+        if (input != null)
+        {
+            var fld = new RoundField { Left = P, Top = y, Width = W - 2 * P, Height = 36, Font = Theme.UI(11f), Placeholder = message };
+            fld.Box.Text = input; box = fld.Box; f.Controls.Add(fld); y += 48;
+            if (input == "" && Recent != null && Recent.Count > 0)
+            {
+                f.Add(Lang.T("最近使用", "Recent"), 9f, FontStyle.Regular, Theme.Secondary, P, y, 200, 18); y += 22;
+                int x = P; var bx0 = box;
+                foreach (var n in Recent)
+                {
+                    var chip = Theme.Btn(n, 3);
+                    chip.Width = Math.Min(150, TextRenderer.MeasureText(n, chip.Font).Width + 26);
+                    if (x + chip.Width > W - P) break;
+                    chip.Left = x; chip.Top = y; x += chip.Width + 8;
+                    var name = n; chip.Click += delegate { bx0.Text = name; bx0.Focus(); bx0.SelectAll(); };
+                    f.Controls.Add(chip);
+                }
+                y += 38;
+            }
+        }
+        var no = f.Buttons(action, kind, y + 6, W, P);
+        var bx = box; f.Shown += delegate { f.Activate(); if (bx != null) bx.Focus(); else no.Focus(); }; // 破壞性動作預設焦點在「取消」
+        Theme.Fit(f);
+        return f;
+    }
+}
+
+// 編輯或加入一筆記錄
+static class EditRec
+{
+    public static bool Show(Rec r, bool isNew, List<string> names)
+    {
+        Func<bool> commit;
+        using (var f = Build(r, isNew, names, out commit)) return f.ShowDialog() == DialogResult.OK && commit();
+    }
+    static DateTimePicker Picker(string fmt, bool updown, int x, int y, int w)
+    {
+        return new DateTimePicker { Format = DateTimePickerFormat.Custom, CustomFormat = fmt, ShowUpDown = updown, Left = x, Top = y, Width = w, Font = Theme.UI(11f), CalendarMonthBackground = Color.White };
+    }
+    public static Form Build(Rec r, bool isNew, List<string> names, out Func<bool> commit)
+    {
+        const int W = 380, P = 24;
+        var f = new Sheet();
+        f.Add(isNew ? Lang.T("加入記錄", "Add Entry") : Lang.T("編輯記錄", "Edit Entry"), 13f, FontStyle.Bold, Theme.Text, P, 22, W - 2 * P, 28);
+        int y = 62;
+        f.Add(Lang.T("名稱", "Name"), 9f, FontStyle.Regular, Theme.Secondary, P, y, 200, 18);
+        var fld = new RoundField { Left = P, Top = y + 20, Width = W - 2 * P, Height = 36, Font = Theme.UI(11f), Placeholder = Lang.T("未命名", "Untitled") };
+        fld.Box.Text = r.Name;
+        fld.Box.AutoCompleteMode = AutoCompleteMode.SuggestAppend; fld.Box.AutoCompleteSource = AutoCompleteSource.CustomSource;
+        fld.Box.AutoCompleteCustomSource.AddRange(names.ToArray());
+        f.Controls.Add(fld); y += 68;
+        int dw = 136, cw = (W - 2 * P - 20 - dw) / 2; // 日期欄寬一點
+        f.Add(Lang.T("日期", "Date"), 9f, FontStyle.Regular, Theme.Secondary, P, y, dw, 18);
+        f.Add(Lang.T("開始", "Start"), 9f, FontStyle.Regular, Theme.Secondary, P + dw + 10, y, cw, 18);
+        f.Add(Lang.T("結束", "End"), 9f, FontStyle.Regular, Theme.Secondary, P + dw + cw + 20, y, cw, 18);
+        var day = Picker("yyyy/MM/dd", false, P, y + 20, dw); day.Value = r.Start.Date;
+        var s = Picker("HH:mm", true, P + dw + 10, y + 20, cw); s.Value = r.Start;
+        var e = Picker("HH:mm", true, P + dw + cw + 20, y + 20, cw); e.Value = r.End;
+        f.Controls.Add(day); f.Controls.Add(s); f.Controls.Add(e); y += 64;
+        var len = f.Add("", 10f, FontStyle.Regular, Theme.Secondary, P, y, W - 2 * P, 22);
+        bool changed = isNew;
+        Func<DateTime> st = delegate { return day.Value.Date + new TimeSpan(s.Value.Hour, s.Value.Minute, 0); };
+        Func<DateTime> en = delegate { var t = day.Value.Date + new TimeSpan(e.Value.Hour, e.Value.Minute, 0); return t <= st() ? t.AddDays(1) : t; }; // 跨午夜
+        Action upd = delegate
+        {
+            long sec = changed ? (long)(en() - st()).TotalSeconds : r.Seconds;
+            len.Text = Lang.T("總計 ", "Total ") + Timer2.Hm(sec) + (!changed && r.Seconds < (long)(r.End - r.Start).TotalSeconds - 59 ? Lang.T("・不含暫停時間", " · excludes pauses") : "") + (en().Date != st().Date ? Lang.T("・結束於隔天", " · ends next day") : "");
+        };
+        EventHandler ch = delegate { changed = true; upd(); };
+        day.ValueChanged += ch; s.ValueChanged += ch; e.ValueChanged += ch;
+        upd(); y += 34;
+        f.Buttons(isNew ? Lang.T("加入", "Add") : Lang.T("儲存", "Save"), 1, y, W, P);
+        f.Shown += delegate { f.Activate(); fld.Box.Focus(); };
+        Theme.Fit(f);
+        commit = delegate
+        {
+            r.Name = fld.Box.Text.Trim().Replace("\t", " ");
+            if (changed) { r.Start = st(); r.End = en(); r.Seconds = (long)(r.End - r.Start).TotalSeconds; }
+            return true;
+        };
+        return f;
+    }
+}
+
+// 選單：圓角、內縮的藍色選取、內距加大
+class MenuColors : ProfessionalColorTable
+{
+    public override Color ToolStripDropDownBackground { get { return Color.FromArgb(250, 250, 252); } }
+    public override Color ImageMarginGradientBegin { get { return ToolStripDropDownBackground; } }
+    public override Color ImageMarginGradientMiddle { get { return ToolStripDropDownBackground; } }
+    public override Color ImageMarginGradientEnd { get { return ToolStripDropDownBackground; } }
+    public override Color MenuBorder { get { return Theme.Line; } }
+}
+class MenuLook : ToolStripProfessionalRenderer
+{
+    public MenuLook() : base(new MenuColors()) { RoundedEdges = false; }
+    public static void Style(ToolStripDropDownMenu m)
+    {
+        m.Renderer = new MenuLook(); m.Font = Theme.UI(10f); m.BackColor = Color.FromArgb(250, 250, 252); m.ForeColor = Theme.Text;
+        m.Padding = new Padding(6, 6, 6, 6); m.ShowImageMargin = false;
+        m.HandleCreated += delegate { Theme.Round(m.Handle); };
+        foreach (ToolStripItem i in m.Items)
+        {
+            var mi = i as ToolStripMenuItem; if (mi == null) continue;
+            mi.Padding = new Padding(0, 4, 8, 4);
+            if (mi.HasDropDownItems) Style((ToolStripDropDownMenu)mi.DropDown);
+        }
+    }
+    protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e) { } // 圓角邊框由系統畫
+    protected override void OnRenderImageMargin(ToolStripRenderEventArgs e) { }
+    protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+    {
+        if (!e.Item.Selected || !e.Item.Enabled) return;
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        Theme.Fill(e.Graphics, new RectangleF(0, 0, e.Item.Width, e.Item.Height), 6 * Pill.Dpi, Theme.Accent); // Padding 已讓項目內縮
+    }
+    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+    {
+        Color c = !e.Item.Enabled ? Theme.Secondary : e.Item.Selected ? Color.White : Theme.Text;
+        TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, e.TextRectangle, c, e.TextFormat);
+    }
+    protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+    {
+        var r = e.ImageRectangle;
+        Pill.DrawIcon(e.Graphics, "check", r.X + r.Width / 2f, r.Y + r.Height / 2f, 10 * Pill.Dpi, e.Item.Selected ? Color.White : Theme.Accent);
+    }
+    protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e) { e.ArrowColor = e.Item.Selected ? Color.White : Theme.Secondary; base.OnRenderArrow(e); }
+    protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+    {
+        int y = e.Item.Height / 2; float d = Pill.Dpi;
+        using (var p = new Pen(Theme.Line)) e.Graphics.DrawLine(p, 8 * d, y, e.Item.Width - 8 * d, y);
+    }
+}
+
+// 分段控制（今天／本週／本月／全部）
+class Seg : Control
+{
+    string[] items; int index; public event EventHandler Changed;
+    public int Index { get { return index; } set { index = value; Invalidate(); } }
+    public Seg(string[] items)
+    {
+        this.items = items; Cursor = Cursors.Hand; Font = Theme.UI(10f);
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+    }
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        int i = Math.Max(0, Math.Min(items.Length - 1, e.X * items.Length / Math.Max(1, Width)));
+        if (i != index) { index = i; Invalidate(); if (Changed != null) Changed(this, EventArgs.Empty); }
+    }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.Clear(Parent.BackColor); g.SmoothingMode = SmoothingMode.AntiAlias;
+        float d = Pill.Dpi, w = (Width - 4f) / items.Length;
+        Theme.Fill(g, new RectangleF(0, 0, Width, Height), 9 * d, Color.FromArgb(227, 227, 232));
+        var sel = new RectangleF(2 + w * index, 2, w, Height - 4);
+        Theme.Fill(g, new RectangleF(sel.X, sel.Y + 1, sel.Width, sel.Height), 7 * d, Color.FromArgb(20, 0, 0, 0)); // 陰影
+        Theme.Fill(g, sel, 7 * d, Color.White);
+        for (int i = 0; i < items.Length; i++)
+        {
+            if (i > 0 && i != index && i != index + 1) // 未選取的區段之間的細分隔線
+                using (var p = new Pen(Color.FromArgb(205, 205, 210))) g.DrawLine(p, 2 + w * i, Height * 0.3f, 2 + w * i, Height * 0.7f);
+            using (var f = Theme.UI(10f, i == index ? FontStyle.Bold : FontStyle.Regular))
+                TextRenderer.DrawText(g, items[i], f, Rectangle.Round(new RectangleF(2 + w * i, 0, w, Height)), Theme.Text, Theme.Center);
+        }
+    }
+}
+
+class RecordsForm : Form
+{
+    public List<Rec> Recs; Action save; Action<string> again; Func<Rec> running;
+    Seg seg; RecList list; Panel host, bar; RoundBtn selBtn, barAll, barRename, barDel; Label barText;
+    public bool Selecting;
+    public RecList List { get { return list; } }
+    ToolTip tips = new ToolTip();
+    System.Windows.Forms.Timer live = new System.Windows.Forms.Timer { Interval = 20000 };
+
+    public RecordsForm(List<Rec> recs, Action save, Action<string> again, Func<Rec> running)
+    {
+        Recs = recs; this.save = save; this.again = again; this.running = running;
+        Text = Lang.T("記錄", "Records"); Size = new Size(520, 640); MinimumSize = new Size(440, 420); StartPosition = FormStartPosition.CenterScreen;
+        Theme.Apply(this); KeyPreview = true;
+
+        // 頂部：大標題 + 工具列（選取、加入、輸出），下面是分段控制
+        var top = new Panel { Dock = DockStyle.Top, Height = 104 };
+        var title = new Label { Text = Lang.T("記錄", "Records"), Font = Theme.UI(20f, FontStyle.Bold), Left = 18, Top = 12, Height = 40, AutoSize = false, Width = 160, TextAlign = ContentAlignment.MiddleLeft };
+        selBtn = Theme.Btn(Lang.T("選取", "Select"), 0); Theme.Fit(selBtn); selBtn.Top = 16;
+        var add = Theme.Icon("plus", Lang.T("加入記錄", "Add Entry"), tips); add.Top = 16;
+        var exp = Theme.Icon("share", Lang.T("輸出…", "Export…"), tips); exp.Top = 16;
+        selBtn.Click += delegate { SetSelecting(!Selecting); };
+        add.Click += delegate { AddNew(); }; exp.Click += delegate { Export(); };
+        seg = new Seg(new[] { Lang.T("今天", "Today"), Lang.T("本週", "This Week"), Lang.T("本月", "This Month"), Lang.T("全部", "All") }) { Left = 20, Top = 62, Height = 32, Index = 1 };
+        seg.Changed += delegate { list.Rebuild(); host.AutoScrollPosition = Point.Empty; SelectionChanged(); };
+        top.Controls.Add(title); top.Controls.Add(selBtn); top.Controls.Add(add); top.Controls.Add(exp); top.Controls.Add(seg);
+        top.Resize += delegate
+        {
+            int m = (int)(20 * Pill.Dpi), gap = (int)(8 * Pill.Dpi);
+            exp.Left = top.ClientSize.Width - m - exp.Width; add.Left = exp.Left - gap - add.Width; selBtn.Left = add.Left - gap - selBtn.Width;
+            seg.Width = top.ClientSize.Width - 2 * m;
+        };
+
+        // 底部：選取時出現的動作列
+        bar = new Panel { Dock = DockStyle.Bottom, Height = 56, BackColor = Color.FromArgb(250, 250, 252), Visible = false };
+        bar.Paint += delegate(object s, PaintEventArgs e) { using (var p = new Pen(Theme.Line)) e.Graphics.DrawLine(p, 0, 0, bar.Width, 0); };
+        barText = new Label { Left = 20, Top = 12, Height = 32, Width = 200, TextAlign = ContentAlignment.MiddleLeft, ForeColor = Theme.Secondary, UseMnemonic = false };
+        barAll = Theme.Btn(Lang.T("全選", "Select All"), 0); barRename = Theme.Btn(Lang.T("重新命名…", "Rename…"), 0); barDel = Theme.Btn(Lang.T("刪除", "Delete"), 2);
+        Theme.Fit(barAll); Theme.Fit(barRename); Theme.Fit(barDel);
+        barAll.Top = barRename.Top = barDel.Top = 12;
+        barAll.Click += delegate { list.SelectAll(!list.AllSelected); SelectionChanged(); };
+        barRename.Click += delegate { RenameMany(new List<Rec>(list.Sel)); };
+        barDel.Click += delegate { DeleteMany(new List<Rec>(list.Sel)); };
+        bar.Controls.Add(barText); bar.Controls.Add(barAll); bar.Controls.Add(barRename); bar.Controls.Add(barDel);
+        bar.Resize += delegate
+        {
+            int m = (int)(20 * Pill.Dpi), gap = (int)(8 * Pill.Dpi);
+            barDel.Left = bar.ClientSize.Width - m - barDel.Width; barRename.Left = barDel.Left - gap - barRename.Width; barAll.Left = barRename.Left - gap - barAll.Width;
+            barText.Width = Math.Max(10, barAll.Left - barText.Left - gap);
+        };
+
+        host = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+        list = new RecList(this);
+        host.Controls.Add(list);
+        host.Resize += delegate { list.Width = host.Width - SystemInformation.VerticalScrollBarWidth; }; // 預留捲軸寬，才不會出現橫向捲軸
+        Controls.Add(host); Controls.Add(bar); Controls.Add(top);
+        Theme.Fit(this);
+        list.Width = host.Width - SystemInformation.VerticalScrollBarWidth; list.Rebuild();
+        live.Tick += delegate { if (running() != null) list.Rebuild(); }; live.Start();
+        FormClosed += delegate { live.Dispose(); };
+    }
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        if (e.KeyCode == Keys.Delete && list.Sel.Count > 0) DeleteMany(new List<Rec>(list.Sel));
+        else if (e.KeyCode == Keys.A && e.Control) { list.SelectAll(true); SelectionChanged(); }
+        else if (e.KeyCode == Keys.Escape) { if (Selecting) SetSelecting(false); else { list.Sel.Clear(); list.Invalidate(); SelectionChanged(); } }
+        base.OnKeyDown(e);
+    }
+    public void SetSelecting(bool on)
+    {
+        Selecting = on; selBtn.Text = on ? Lang.T("完成", "Done") : Lang.T("選取", "Select"); Theme.Fit(selBtn); selBtn.Parent.PerformLayout();
+        if (!on) list.Sel.Clear();
+        var top = selBtn.Parent; top.Width += 1; top.Width -= 1; // 觸發重新排列
+        list.Rebuild(); SelectionChanged();
+    }
+    public void SelectionChanged()
+    {
+        int n = list.Sel.Count; long s = 0; foreach (var r in list.Sel) s += r.Seconds;
+        bar.Visible = Selecting || n > 1;
+        barText.Text = n == 0 ? Lang.T("選取項目", "Select Items") : Lang.T("已選取 ", "") + n + Lang.T(" 項・", " selected · ") + Timer2.Hm(s);
+        barRename.Enabled = barDel.Enabled = n > 0;
+        barAll.Text = list.AllSelected && n > 0 ? Lang.T("取消全選", "Deselect All") : Lang.T("全選", "Select All"); Theme.Fit(barAll); bar.Width += 1; bar.Width -= 1;
+    }
+
+    public void Reload() { list.Rebuild(); SelectionChanged(); }
+    public Rec Live; // 正在計的這段（列表中顯示但不能改）
+    public List<Rec> Filtered()
+    {
+        var today = DateTime.Today; int r = seg.Index;
+        DateTime from = r == 0 ? today : r == 1 ? today.AddDays(-(((int)today.DayOfWeek + 6) % 7)) : r == 2 ? new DateTime(today.Year, today.Month, 1) : DateTime.MinValue;
+        var res = new List<Rec>();
+        foreach (var x in Recs) if (x.Start >= from) res.Add(x);
+        Live = running(); if (Live != null && Live.Start >= from) res.Add(Live);
+        res.Sort(delegate(Rec a, Rec b) { return b.Start.CompareTo(a.Start); }); // 新的在上
+        return res;
+    }
+    public List<string> Names()
+    {
+        var seen = new HashSet<string>(); var res = new List<string>();
+        for (int i = Recs.Count - 1; i >= 0; i--) { var n = Recs[i].Name; if (n != "" && seen.Add(n)) res.Add(n); }
+        return res;
+    }
+    public bool TimerRunning { get { return running() != null; } }
+    static string Quote(Rec r) { return r.Name != "" ? Lang.T("「", "“") + r.Name + Lang.T("」", "”") : Lang.T("這筆記錄", "this entry"); }
+
+    public void Edit(Rec r) { if (r == Live) return; if (EditRec.Show(r, false, Names())) { save(); Reload(); } }
+    public void Again(Rec r) { if (TimerRunning) return; again(r.Name); Reload(); }
+    public void DeleteMany(List<Rec> rs)
+    {
+        rs.Remove(Live); if (rs.Count == 0) return;
+        string title = rs.Count == 1 ? Lang.T("要刪除", "Delete ") + Quote(rs[0]) + Lang.T("嗎？", "?") : Lang.T("要刪除 ", "Delete ") + rs.Count + Lang.T(" 個項目嗎？", " items?");
+        if (Ask.Show(title, Lang.T("此動作無法還原。", "This can't be undone."), Lang.T("刪除", "Delete"), 2, null) == null) return;
+        foreach (var r in rs) Recs.Remove(r);
+        list.Sel.Clear(); save(); Reload();
+    }
+    public void RenameMany(List<Rec> rs)
+    {
+        rs.Remove(Live); if (rs.Count == 0) return;
+        Ask.Recent = null;
+        string n = Ask.Show(rs.Count == 1 ? Lang.T("重新命名", "Rename") : Lang.T("重新命名 ", "Rename ") + rs.Count + Lang.T(" 個項目", " items"), Lang.T("未命名", "Untitled"), Lang.T("重新命名", "Rename"), 1, rs[0].Name);
+        if (n == null) return;
+        foreach (var r in rs) r.Name = n.Replace("\t", " ");
+        save(); Reload();
+    }
+    void AddNew()
+    {
+        var end = DateTime.Now; end = end.AddSeconds(-end.Second).AddMilliseconds(-end.Millisecond);
+        var r = new Rec { Start = end.AddHours(-1), End = end, Seconds = 3600 };
+        if (!EditRec.Show(r, true, Names())) return;
+        Recs.Add(r); save(); Reload();
+    }
+    void Export()
+    {
+        var rows = list.Sel.Count > 1 ? new List<Rec>(list.Sel) : Filtered(); // 有多選就只輸出選取的
+        rows.Remove(Live); rows.Sort(delegate(Rec a, Rec b) { return a.Start.CompareTo(b.Start); });
+        using (var d = new SaveFileDialog { Filter = Lang.T("CSV（可用 Excel 開啟）|*.csv", "CSV (opens in Excel)|*.csv"), FileName = Lang.T("TiMe 記錄 ", "TiMe Records ") + DateTime.Today.ToString("yyyy-MM-dd") + ".csv", InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop) })
+        {
+            if (d.ShowDialog(this) != DialogResult.OK) return;
+            var sb = new StringBuilder(Lang.T("日期,名稱,開始,結束,時間,分鐘\r\n", "Date,Name,Start,End,Time,Minutes\r\n"));
+            foreach (var r in rows)
+                sb.Append(r.Start.ToString("yyyy-MM-dd")).Append(",\"").Append(r.Name.Replace("\"", "\"\"")).Append("\",")
+                  .Append(r.Start.ToString("HH:mm")).Append(',').Append(r.End.ToString("HH:mm")).Append(',')
+                  .Append(Timer2.Hm(r.Seconds)).Append(',').Append(r.Seconds / 60).Append("\r\n");
+            try
+            {
+                File.WriteAllText(d.FileName, sb.ToString(), new UTF8Encoding(true)); // 有 BOM，Excel 才不會亂碼
+                System.Diagnostics.Process.Start("explorer.exe", "/select,\"" + d.FileName + "\"");
+            }
+            catch (Exception ex) { Ask.Show(Lang.T("無法輸出", "Couldn't export"), ex.Message, Lang.T("好", "OK"), 1, null); }
+        }
+    }
+    public string RangeName { get { return new[] { Lang.T("今天", "Today"), Lang.T("本週", "This Week"), Lang.T("本月", "This Month"), Lang.T("所有時間", "All Time") }[seg.Index]; } }
+}
+
+// 記錄清單：總計卡片（含各名稱分佈），再依日期分組的圓角卡片。支援多選
+class RecList : Control
+{
+    RecordsForm owner;
+    class Item { public int Kind; public Rec R; public string Title, Right; public int Y, H; public bool Last; public List<KeyValuePair<string, long>> Names; public long Total; public int Count; }
+    // Kind: 0 總計卡片、1 日期標題、2 日期卡片底、3 一筆記錄、4 空白提示
+    List<Item> items = new List<Item>();
+    List<Rec> rows = new List<Rec>();
+    Item hot; Rec anchor;
+    public HashSet<Rec> Sel = new HashSet<Rec>();
+    ContextMenuStrip ctx = new ContextMenuStrip { ShowCheckMargin = false };
+    ToolStripMenuItem miEdit, miAgain, miRename, miDel;
+    int P(float v) { return (int)Math.Round(v * Pill.Dpi); }
+
+    public RecList(RecordsForm owner)
+    {
+        this.owner = owner; BackColor = Theme.Bg;
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+        miEdit = new ToolStripMenuItem(Lang.T("編輯…", "Edit…"), null, delegate { foreach (var r in Sel) { owner.Edit(r); break; } });
+        miAgain = new ToolStripMenuItem(Lang.T("再次計時", "Start Again"), null, delegate { foreach (var r in Sel) { owner.Again(r); break; } });
+        miRename = new ToolStripMenuItem(Lang.T("重新命名…", "Rename…"), null, delegate { owner.RenameMany(new List<Rec>(Sel)); });
+        miDel = new ToolStripMenuItem(Lang.T("刪除", "Delete"), null, delegate { owner.DeleteMany(new List<Rec>(Sel)); });
+        ctx.Items.AddRange(new ToolStripItem[] { miEdit, miAgain, miRename, new ToolStripSeparator(), miDel });
+        MenuLook.Style(ctx);
+    }
+    int Selectable { get { int n = 0; foreach (var r in rows) if (r != owner.Live) n++; return n; } }
+    public bool AllSelected { get { return Sel.Count > 0 && Sel.Count == Selectable; } }
+    public void SelectAll(bool on) { Sel.Clear(); if (on) foreach (var r in rows) if (r != owner.Live) Sel.Add(r); Invalidate(); }
+
+    public void Rebuild()
+    {
+        items.Clear();
+        rows = owner.Filtered();
+        Sel.RemoveWhere(delegate(Rec r) { return !rows.Contains(r) || r == owner.Live; });
+        int y = P(4);
+        long total = 0; var by = new Dictionary<string, long>();
+        foreach (var r in rows) { total += r.Seconds; var n = r.Name == "" ? Lang.T("未命名", "Untitled") : r.Name; long v; by.TryGetValue(n, out v); by[n] = v + r.Seconds; }
+        var names = new List<KeyValuePair<string, long>>(by); names.Sort(delegate(KeyValuePair<string, long> a, KeyValuePair<string, long> b) { return b.Value.CompareTo(a.Value); });
+        if (names.Count > 5) names.RemoveRange(5, names.Count - 5);
+        if (names.Count == 1) names.Clear(); // 只有一種就不必比較
+        var sum = new Item { Kind = 0, Y = y, H = P(86 + (names.Count > 0 ? 6 + 26 * names.Count : 0)), Names = names, Total = total, Count = rows.Count, Title = owner.RangeName };
+        items.Add(sum); y += sum.H + P(16);
+        if (rows.Count == 0) { items.Add(new Item { Kind = 4, Y = y, H = P(80) }); y += P(80); }
+        int i = 0;
+        while (i < rows.Count)
+        {
+            var day = rows[i].Start.Date; int j = i; long dt = 0;
+            while (j < rows.Count && rows[j].Start.Date == day) { dt += rows[j].Seconds; j++; }
+            items.Add(new Item { Kind = 1, Y = y, H = P(30), Title = DayName(day), Right = Timer2.Hm(dt) }); y += P(30);
+            items.Add(new Item { Kind = 2, Y = y, H = (j - i) * P(54) });
+            for (int k = i; k < j; k++) { items.Add(new Item { Kind = 3, R = rows[k], Y = y, H = P(54), Last = k == j - 1 }); y += P(54); }
+            y += P(16); i = j;
+        }
+        Height = y + P(12);
+        Invalidate();
+    }
+    static string DayName(DateTime d)
+    {
+        if (d == DateTime.Today) return Lang.T("今天", "Today");
+        if (d == DateTime.Today.AddDays(-1)) return Lang.T("昨天", "Yesterday");
+        return d.ToString(d.Year == DateTime.Today.Year ? Lang.T("M月d日 dddd", "dddd, MMM d") : Lang.T("yyyy年M月d日 dddd", "dddd, MMM d, yyyy"), Lang.Culture);
+    }
+
+    Item Hit(Point p) { foreach (var it in items) if (it.Kind == 3 && p.Y >= it.Y && p.Y < it.Y + it.H && p.X >= P(20) && p.X < Width - P(20)) return it; return null; }
+    protected override void OnMouseMove(MouseEventArgs e) { var h = Hit(e.Location); if (h != hot) { hot = h; Cursor = h != null ? Cursors.Hand : Cursors.Default; Invalidate(); } }
+    protected override void OnMouseLeave(EventArgs e) { hot = null; Invalidate(); }
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        Focus();
+        var h = Hit(e.Location); var mods = ModifierKeys;
+        Rec r = h != null ? h.R : null; bool live = r != null && r == owner.Live;
+        if (e.Button == MouseButtons.Right)
+        {
+            if (r == null) return;
+            if (!Sel.Contains(r)) { Sel.Clear(); if (!live) Sel.Add(r); anchor = r; }
+            int n = Sel.Count; bool one = n == 1;
+            miEdit.Visible = miAgain.Visible = one || live; miEdit.Enabled = !live; miAgain.Enabled = !owner.TimerRunning;
+            if (live) { miAgain.Visible = false; }
+            miRename.Text = one ? Lang.T("重新命名…", "Rename…") : Lang.T("重新命名 ", "Rename ") + n + Lang.T(" 個項目…", " items…"); miRename.Visible = n > 0;
+            miDel.Text = one ? Lang.T("刪除", "Delete") : Lang.T("刪除 ", "Delete ") + n + Lang.T(" 個項目", " items"); miDel.Visible = n > 0;
+            Invalidate(); owner.SelectionChanged();
+            if (live && n == 0) return; // 進行中的那段沒有可做的事
+            ctx.Show(this, e.Location); return;
+        }
+        if (r == null) { if (!owner.Selecting && mods == Keys.None) Sel.Clear(); }
+        else if (live) { }
+        else if ((mods & Keys.Shift) != 0 && anchor != null && rows.Contains(anchor))
+        {
+            int a = rows.IndexOf(anchor), b = rows.IndexOf(r);
+            if ((mods & Keys.Control) == 0) Sel.Clear();
+            for (int k = Math.Min(a, b); k <= Math.Max(a, b); k++) if (rows[k] != owner.Live) Sel.Add(rows[k]);
+        }
+        else if (owner.Selecting || (mods & Keys.Control) != 0) { if (!Sel.Remove(r)) Sel.Add(r); anchor = r; }
+        else { Sel.Clear(); Sel.Add(r); anchor = r; }
+        Invalidate(); owner.SelectionChanged();
+    }
+    protected override void OnMouseDoubleClick(MouseEventArgs e) { var h = Hit(e.Location); if (h != null && e.Button == MouseButtons.Left && !owner.Selecting && ModifierKeys == Keys.None) owner.Edit(h.R); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.Clear(BackColor); g.SmoothingMode = SmoothingMode.AntiAlias;
+        int L = P(20), R = Width - P(20); float rad = P(12);
+        var clip = e.ClipRectangle;
+        var TF = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+        using (var fTitle = Theme.UI(10f)) using (var fBig = Theme.UI(24f, FontStyle.Bold)) using (var fName = Theme.UI(10.5f)) using (var fSmall = Theme.UI(9f)) using (var fDur = Theme.UI(11f, FontStyle.Bold)) using (var fHead = Theme.UI(9.5f, FontStyle.Bold))
+        foreach (var it in items)
+        {
+            if (it.Y > clip.Bottom || it.Y + it.H < clip.Top) continue;
+            if (it.Kind == 0)
+            {
+                Theme.Fill(g, new RectangleF(L, it.Y, R - L, it.H), rad, Theme.Card);
+                int pad = P(16);
+                TextRenderer.DrawText(g, it.Title, fTitle, new Rectangle(L + pad, it.Y + P(12), P(200), P(20)), Theme.Secondary, TF);
+                TextRenderer.DrawText(g, it.Count + Lang.T(" 個項目", " items"), fTitle, new Rectangle(R - pad - P(120), it.Y + P(12), P(120), P(20)), Theme.Secondary, TF | TextFormatFlags.Right);
+                TextRenderer.DrawText(g, Timer2.Hm(it.Total), fBig, new Rectangle(L + pad, it.Y + P(34), P(260), P(42)), Theme.Text, TF);
+                long max = 1; foreach (var n in it.Names) max = Math.Max(max, n.Value);
+                int ny = it.Y + P(88), nameW = (R - L) * 36 / 100, barX = L + pad + nameW, barW = R - pad - P(58) - barX;
+                foreach (var n in it.Names)
+                {
+                    TextRenderer.DrawText(g, n.Key, fSmall, new Rectangle(L + pad, ny, nameW - P(10), P(22)), n.Key == Lang.T("未命名", "Untitled") ? Theme.Secondary : Theme.Text, TF);
+                    Theme.Fill(g, new RectangleF(barX, ny + P(8), barW, P(6)), P(3), Theme.Field);
+                    Theme.Fill(g, new RectangleF(barX, ny + P(8), Math.Max(P(6), barW * n.Value / (float)max), P(6)), P(3), Theme.Accent);
+                    TextRenderer.DrawText(g, Timer2.Hm(n.Value), fSmall, new Rectangle(R - pad - P(50), ny, P(50), P(22)), Theme.Secondary, TF | TextFormatFlags.Right);
+                    ny += P(26);
+                }
+            }
+            else if (it.Kind == 1)
+            {
+                TextRenderer.DrawText(g, it.Title, fHead, new Rectangle(L + P(16), it.Y, P(260), it.H), Theme.Secondary, TF);
+                TextRenderer.DrawText(g, it.Right, fHead, new Rectangle(R - P(16) - P(120), it.Y, P(120), it.H), Theme.Secondary, TF | TextFormatFlags.Right);
+            }
+            else if (it.Kind == 2) Theme.Fill(g, new RectangleF(L, it.Y, R - L, it.H), rad, Theme.Card);
+            else if (it.Kind == 3)
+            {
+                var r = it.R; bool live = r == owner.Live, sel = Sel.Contains(r);
+                var row = new RectangleF(L + P(4), it.Y + P(3), R - L - P(8), it.H - P(6));
+                if (sel) Theme.Fill(g, row, P(9), Theme.SelBg);
+                else if (it == hot && !live) Theme.Fill(g, row, P(9), Color.FromArgb(245, 245, 248));
+                int x = L + P(16), cy = it.Y + it.H / 2;
+                if (owner.Selecting) // 選取圈
+                {
+                    float rr = P(10);
+                    if (live) { }
+                    else if (sel) { using (var b = new SolidBrush(Theme.Accent)) g.FillEllipse(b, x, cy - rr, 2 * rr, 2 * rr); Pill.DrawIcon(g, "check", x + rr, cy, P(10), Color.White); }
+                    else using (var p = new Pen(Theme.Tertiary, 1.5f * Pill.Dpi)) g.DrawEllipse(p, x, cy - rr, 2 * rr, 2 * rr);
+                    x += P(32);
+                }
+                int tx = x;
+                if (live) { using (var b = new SolidBrush(Theme.Running)) g.FillEllipse(b, x, it.Y + P(16), P(8), P(8)); tx += P(14); }
+                TextRenderer.DrawText(g, r.Name != "" ? r.Name : Lang.T("未命名", "Untitled"), fName, new Rectangle(tx, it.Y + P(8), R - P(100) - tx, P(22)), r.Name != "" ? Theme.Text : Theme.Secondary, TF);
+                string span = r.Start.ToString("HH:mm") + " – " + (live ? Lang.T("進行中", "now") : r.End.ToString("HH:mm") + (r.End.Date != r.Start.Date ? Lang.T("（隔天）", " (+1 day)") : ""));
+                TextRenderer.DrawText(g, span, fSmall, new Rectangle(x, it.Y + P(30), R - P(100) - x, P(18)), Theme.Secondary, TF);
+                TextRenderer.DrawText(g, Timer2.Hm(r.Seconds), fDur, new Rectangle(R - P(16) - P(80), it.Y, P(80), it.H), live ? Theme.Running : Theme.Text, TF | TextFormatFlags.Right);
+                if (!it.Last) using (var p = new Pen(Theme.Line)) g.DrawLine(p, x, it.Y + it.H - 1, R, it.Y + it.H - 1);
+            }
+            else if (it.Kind == 4)
+            {
+                TextRenderer.DrawText(g, Lang.T("沒有記錄", "No Records"), fName, new Rectangle(L, it.Y + P(10), R - L, P(24)), Theme.Secondary, Theme.Center);
+                TextRenderer.DrawText(g, Lang.T("完成一段計時後，記錄就會顯示在這裡。", "Finish a timer and it shows up here."), fSmall, new Rectangle(L, it.Y + P(36), R - L, P(20)), Theme.Tertiary, Theme.Center);
+            }
+        }
+    }
+}
+
+class App : ApplicationContext
+{
+    Pill pill = new Pill();
+    NotifyIcon tray = new NotifyIcon();
+    Timer2 t = new Timer2();
+    List<Rec> recs;
+    System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer(), hoverTick = new System.Windows.Forms.Timer();
+    RecordsForm recForm;
+    ToolStripMenuItem miAuto, miToday;
+    ContextMenuStrip menu;
+    int ticks;
+    public const string ShowEventName = "TiMe_show_panel";
+
+    // Segoe Fluent Icons 字碼
+    const string GPlay = "play", GPause = "pause", GReset = "reset", GSave = "check", GCancel = "x", GMore = "more"; // Pill.DrawIcon 的向量圖示
+
+    public App(bool fromUser)
+    {
+        recs = Store.Load();
+        Store.LoadState(t);
+
+        menu = new ContextMenuStrip { ShowImageMargin = false, ShowCheckMargin = true };
+        miToday = new ToolStripMenuItem { Enabled = false }; // 選單頂端直接顯示今日總計
+        menu.Items.Add(miToday); menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(Lang.T("記錄…", "Records…"), null, delegate { ShowRecords(); });
+        var miSize = new ToolStripMenuItem(Lang.T("大小", "Size"));
+        foreach (var z in new[] { new { N = Lang.T("小", "Small"), V = 0.8f }, new { N = Lang.T("中", "Medium"), V = 1f }, new { N = Lang.T("大", "Large"), V = 1.4f }, new { N = Lang.T("特大", "Extra Large"), V = 2f } })
+        {
+            var item = new ToolStripMenuItem(z.N) { Tag = z.V };
+            item.Click += delegate(object s, EventArgs e) { pill.SetZoom((float)((ToolStripMenuItem)s).Tag); SaveSettings(); };
+            miSize.DropDownItems.Add(item);
+        }
+        miSize.DropDownOpening += delegate { foreach (ToolStripMenuItem i in miSize.DropDownItems) i.Checked = Math.Abs((float)i.Tag - pill.Zoom) < 0.05f; };
+        menu.Items.Add(miSize);
+        menu.Items.Add(Lang.T("移到右上角", "Move to Top Right"), null, delegate { PlaceDefault(); SaveSettings(); });
+        miAuto = new ToolStripMenuItem(Lang.T("登入時開啟", "Open at Login"), null, delegate { SetAutostart(!IsAutostart()); });
+        menu.Items.Add(miAuto);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(Lang.T("結束 TiMe", "Quit TiMe"), null, delegate { Quit(); });
+        MenuLook.Style(menu);
+        menu.Opening += delegate { miAuto.Checked = IsAutostart(); miToday.Text = Lang.T("今天  ", "Today  ") + Timer2.Hm(TodaySeconds()); };
+
+        tray.Icon = MakeIcon(); tray.Text = "TiMe"; tray.ContextMenuStrip = menu; tray.Visible = true;
+        tray.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) Reveal(); };
+        pill.ContextMenuStrip = menu;
+        pill.DoubleClickAction = delegate { if (!t.Active) StartNew(); else TogglePause(); };
+        pill.OnMoved = SaveSettings;
+        pill.OnZoomed = SaveSettings;
+
+        if (!LoadSettings()) { pill.SetZoom(1f); PlaceDefault(); }
+        pill.Show(); pill.KeepOnScreen();
+        tick.Interval = 1000; tick.Tick += delegate { Update(); }; tick.Start();
+        hoverTick.Interval = 120; hoverTick.Tick += delegate { CheckHover(); }; hoverTick.Start();
+        SystemEvents.DisplaySettingsChanged += delegate { pill.KeepOnScreen(); };
+        Update();
+
+        // 再點一次 exe：讓膠囊閃一下、展開，告訴使用者「我在這」
+        var ev = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
+        var th = new Thread(delegate() { while (ev.WaitOne()) pill.BeginInvoke(new Action(Reveal)); });
+        th.IsBackground = true; th.Start();
+        if (fromUser) Reveal();
+    }
+
+    int revealUntil;
+    void Reveal()
+    {
+        pill.KeepOnScreen(); pill.ReassertTopmost();
+        revealUntil = Environment.TickCount + 4000; // 展開 4 秒讓使用者看到按鈕
+        SetHover(true);
+        if (!t.Active) tray.ShowBalloonTip(3000, "TiMe", Lang.T("按一下 ▶ 開始計時。拖移即可移動位置。", "Click ▶ to start. Drag to move."), ToolTipIcon.None);
+    }
+
+    void CheckHover()
+    {
+        bool inside = pill.Bounds.Contains(Cursor.Position) || Environment.TickCount < revealUntil || menu.Visible; // 選單開著時別收合
+        if (inside != pill.Hover) SetHover(inside);
+    }
+    void SetHover(bool h)
+    {
+        pill.Hover = h; pill.SetAcrylic(h); Update();
+    }
+
+    void Update()
+    {
+        var now = DateTime.Now;
+        long s = t.Elapsed(now);
+        // hover 時顯示秒數，讓人確認「它真的在跑」
+        pill.Seconds = s; // 展開時膠囊自己顯示秒數
+        pill.Dot = !t.Active ? Color.FromArgb(150, 150, 150) : t.Paused ? Color.FromArgb(255, 185, 0) : Color.FromArgb(108, 203, 95);
+        pill.Buttons.Clear();
+        if (!t.Active) AddBtn(GPlay, Lang.T("開始", "Start"), StartNew, 1);
+        else
+        {
+            AddBtn(t.Paused ? GPlay : GPause, t.Paused ? Lang.T("繼續", "Resume") : Lang.T("暫停", "Pause"), TogglePause, t.Paused ? 1 : 0);
+            AddBtn(GReset, Lang.T("重設", "Reset"), ResetTimer, 0);
+            AddBtn(GSave, Lang.T("完成", "Done"), StopAndSave, 0);
+            AddBtn(GCancel, Lang.T("捨棄", "Discard"), CancelTimer, 2);
+        }
+        AddBtn(GMore, Lang.T("更多", "More"), ShowMenu, 0); // 任何狀態都到得了選單
+        pill.Layout2();
+        tray.Text = t.Active ? ("TiMe " + Timer2.Hm(s) + (t.Paused ? Lang.T(" 已暫停", " paused") : "") + (t.Name != "" ? " - " + t.Name : "")) : "TiMe";
+        if (++ticks % 5 == 0) pill.ReassertTopmost(); // 工作列等視窗可能搶走最上層
+    }
+    void ShowMenu()
+    {
+        var b = pill.Buttons[pill.Buttons.Count - 1].R;
+        menu.Show(pill, new Point(b.Left, b.Bottom + 4));
+    }
+    long TodaySeconds()
+    {
+        long s = 0; foreach (var r in recs) if (r.Start.Date == DateTime.Today) s += r.Seconds;
+        if (t.Active && t.FirstStart.Date == DateTime.Today) s += t.Elapsed(DateTime.Now); // 含正在計的這段
+        return s;
+    }
+    void AddBtn(string g, string tipText, Action a, int kind) { pill.Buttons.Add(new Pill.Btn { Glyph = g, Tip = tipText, Do = a, Kind = kind }); }
+
+    static Icon MakeIcon()
+    {
+        var bmp = new Bitmap(16, 16);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.FillEllipse(Brushes.DimGray, 1, 1, 14, 14);
+            g.DrawLine(new Pen(Color.White, 2f), 8, 8, 8, 3); g.DrawLine(new Pen(Color.White, 2f), 8, 8, 11, 10);
+        }
+        return Icon.FromHandle(bmp.GetHicon());
+    }
+
+    void StartNew()
+    {
+        if (t.Active) return;
+        string name = Prompt();
+        if (name == null) return; // 按取消
+        t.Start(DateTime.Now, name); Store.SaveState(t); Update(); RefreshRecords();
+    }
+    void TogglePause()
+    {
+        if (t.Paused) t.Resume(DateTime.Now); else t.Pause(DateTime.Now);
+        Store.SaveState(t); Update();
+    }
+    void ResetTimer()
+    {
+        if (Ask.Show(Lang.T("要重設計時嗎？", "Reset the timer?"), Lang.T("目前的 ", "The current ") + Timer2.Hm(t.Elapsed(DateTime.Now)) + Lang.T(" 不會被記錄，計時會從 0:00 重新開始。", " won't be logged and the timer restarts at 0:00."), Lang.T("重設", "Reset"), 2, null) == null) return;
+        t.Reset(DateTime.Now); Store.SaveState(t); Update();
+    }
+    void CancelTimer()
+    {
+        if (Ask.Show(Lang.T("要捨棄這段計時嗎？", "Discard this timer?"), Lang.T("目前的 ", "The current ") + Timer2.Hm(t.Elapsed(DateTime.Now)) + Lang.T(" 不會被記錄。", " won't be logged."), Lang.T("捨棄", "Discard"), 2, null) == null) return;
+        t.Stop(DateTime.Now); Store.SaveState(t); Update(); RefreshRecords();
+    }
+    void StopAndSave()
+    {
+        if (!t.Active) return;
+        recs.Add(t.Stop(DateTime.Now)); Store.Save(recs); Store.SaveState(t); Update();
+        tray.ShowBalloonTip(2500, Lang.T("已記錄 ", "Logged ") + Timer2.Hm(recs[recs.Count - 1].Seconds), Lang.T("在「更多」>「記錄」中查看。", "See More > Records."), ToolTipIcon.None);
+        RefreshRecords();
+    }
+    void ShowRecords()
+    {
+        if (recForm == null || recForm.IsDisposed) recForm = new RecordsForm(recs, delegate { Store.Save(recs); }, StartNamed, RunningRec);
+        recForm.Show(); recForm.Activate();
+    }
+    void Quit()
+    {
+        Store.SaveState(t); // 計時中關掉，下次開啟會接著算
+        tray.Visible = false; ExitThread();
+    }
+
+    // 位置記憶
+    static string PosPath { get { return Path.Combine(Store.Dir, "pos.txt"); } }
+    void PlaceDefault()
+    {
+        var wa = Screen.PrimaryScreen.WorkingArea;
+        pill.Location = new Point(wa.Right - pill.MaxWidth - 160, wa.Top + 8); // 避開視窗右上角的關閉鈕
+    }
+    // pos.txt: x,y,zoom
+    void SaveSettings()
+    {
+        try { Directory.CreateDirectory(Store.Dir); File.WriteAllText(PosPath, pill.Left + "," + pill.Top + "," + pill.Zoom.ToString(CultureInfo.InvariantCulture)); } catch { }
+    }
+    bool LoadSettings()
+    {
+        try
+        {
+            var p = File.ReadAllText(PosPath).Split(',');
+            pill.SetZoom(p.Length > 2 ? float.Parse(p[2], CultureInfo.InvariantCulture) : 1f);
+            pill.Location = new Point(int.Parse(p[0]), int.Parse(p[1]));
+            return true;
+        }
+        catch { return false; }
+    }
+
+    string Prompt() { Ask.Recent = RecentNames(4); return Ask.Show(Lang.T("新計時", "New Timer"), Lang.T("名稱（選填）", "Name (optional)"), Lang.T("開始", "Start"), 1, ""); }
+    List<string> RecentNames(int n)
+    {
+        var seen = new HashSet<string>(); var res = new List<string>();
+        for (int i = recs.Count - 1; i >= 0 && res.Count < n; i--) if (recs[i].Name != "" && seen.Add(recs[i].Name)) res.Add(recs[i].Name);
+        return res;
+    }
+    // 記錄視窗的「再計一次」
+    void StartNamed(string name) { if (t.Active) return; t.Start(DateTime.Now, name); Store.SaveState(t); Update(); RefreshRecords(); }
+    Rec RunningRec() { if (!t.Active) return null; var now = DateTime.Now; return new Rec { Start = t.FirstStart, End = now, Seconds = t.Elapsed(now), Name = t.Name }; }
+    void RefreshRecords() { if (recForm != null && !recForm.IsDisposed) recForm.Reload(); }
+
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    static bool IsAutostart()
+    {
+        using (var k = Registry.CurrentUser.OpenSubKey(RunKey)) return k != null && k.GetValue("TiMe") != null;
+    }
+    static void SetAutostart(bool on)
+    {
+        try
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(RunKey, true))
+                if (on) k.SetValue("TiMe", "\"" + Application.ExecutablePath + "\" --autostart"); else k.DeleteValue("TiMe", false);
+        }
+        catch { } // 沒寫成只是不自動啟動，不影響計時
+    }
+
+    // 離屏把對話框和記錄視窗畫成圖檔，檢查外觀不必打開到使用者畫面上
+    static void Render(string dir)
+    {
+        SetProcessDPIAware(); using (var sg = Graphics.FromHwnd(IntPtr.Zero)) Pill.Dpi = sg.DpiX / 96f; // 跟實際執行一樣的縮放
+        TextBox b;
+        Action<Control> mk = null; mk = delegate(Control x) { var h = x.Handle; foreach (Control k in x.Controls) mk(k); };
+        Action<Form, string> snap = delegate(Form f, string n) { mk(f); f.PerformLayout(); var bmp = new Bitmap(f.Width, f.Height); f.DrawToBitmap(bmp, new Rectangle(0, 0, f.Width, f.Height)); bmp.Save(Path.Combine(dir, n)); };
+        snap(Ask.Build(Lang.T("新計時", "New Timer"), Lang.T("名稱（選填）", "Name (optional)"), Lang.T("開始", "Start"), 1, "", out b), "r_new.png");
+        snap(Ask.Build(Lang.T("要捨棄這段計時嗎？", "Discard this timer?"), Lang.T("目前的 0:42 不會被記錄。", "The current 0:42 won't be logged."), Lang.T("捨棄", "Discard"), 2, null, out b), "r_discard.png");
+        var t0 = DateTime.Today.AddHours(9);
+        var demo = new List<Rec> { new Rec { Start = t0, End = t0.AddMinutes(95), Seconds = 5400, Name = Lang.T("線稿", "Line art") }, new Rec { Start = t0.AddHours(3), End = t0.AddHours(4), Seconds = 3300, Name = "" } };
+        demo.Add(new Rec { Start = t0.AddDays(-1), End = t0.AddDays(-1).AddHours(2), Seconds = 7200, Name = Lang.T("上色", "Coloring") });
+        Ask.Recent = new List<string> { Lang.T("線稿", "Line art"), Lang.T("上色", "Coloring"), Lang.T("客戶 A 修改", "Client A revisions") };
+        var nf = Ask.Build(Lang.T("新計時", "New Timer"), Lang.T("名稱（選填）", "Name (optional)"), Lang.T("開始", "Start"), 1, "", out b); snap(nf, "r_new.png");
+        nf.StartPosition = FormStartPosition.Manual; nf.Location = new Point(-4000, -4000); nf.Show(); Application.DoEvents();
+        File.WriteAllText(Path.Combine(dir, "sheet.txt"), nf.Size + " " + nf.ClientSize); nf.Close();
+        Func<bool> cm; snap(EditRec.Build(demo[0], false, new List<string>(), out cm), "r_edit.png");
+        var rf = new RecordsForm(demo, delegate { }, delegate(string s) { }, delegate { return new Rec { Start = DateTime.Now.AddMinutes(-42), End = DateTime.Now, Seconds = 2520, Name = Lang.T("上色", "Coloring") }; });
+        rf.Size = new Size((int)(520 * Pill.Dpi), (int)(640 * Pill.Dpi)); snap(rf, "r_records.png");
+        rf.SetSelecting(true); int cnt = 0; foreach (var x in demo) if (cnt++ < 2) rf.List.Sel.Add(x); rf.SelectionChanged(); rf.List.Invalidate(); snap(rf, "r_records_sel.png");
+        snap(Ask.Build(Lang.T("要刪除 2 個項目嗎？", "Delete 2 items?"), Lang.T("此動作無法還原。", "This can't be undone."), Lang.T("刪除", "Delete"), 2, null, out b), "r_delete.png");
+        // 膠囊：淺／深背景、閒置／計時中、指到各按鈕
+        var p = new Pill(); p.SetZoom(1f); p.Seconds = 3725;
+        Action<string, string, int> btn = delegate(string g, string tip, int kind) { p.Buttons.Add(new Pill.Btn { Glyph = g, Tip = tip, Kind = kind, Do = delegate { } }); };
+        btn("play", Lang.T("開始", "Start"), 1); btn("more", Lang.T("更多", "More"), 0);
+        p.Preview(1, 0, Color.FromArgb(235, 235, 240), 0).Save(Path.Combine(dir, "p_idle_light.png"));
+        p.Preview(0, 0, Color.FromArgb(235, 235, 240), -1).Save(Path.Combine(dir, "p_closed_light.png"));
+        p.Buttons.Clear(); btn("pause", Lang.T("暫停", "Pause"), 0); btn("reset", Lang.T("重設", "Reset"), 0); btn("check", Lang.T("完成", "Done"), 0); btn("x", Lang.T("捨棄", "Discard"), 2); btn("more", Lang.T("更多", "More"), 0);
+        for (int i = 0; i < 5; i++) p.Preview(1, 0, Color.FromArgb(235, 235, 240), i).Save(Path.Combine(dir, "p_run_light_" + i + ".png"));
+        for (int i = 0; i < 5; i++) p.Preview(1, 1, Color.FromArgb(20, 20, 24), i).Save(Path.Combine(dir, "p_run_dark_" + i + ".png"));
+        p.Preview(0.5f, 0, Color.FromArgb(235, 235, 240), -1).Save(Path.Combine(dir, "p_half.png"));
+        p.SetZoom(2.5f); p.Preview(1, 0, Color.FromArgb(235, 235, 240), 1).Save(Path.Combine(dir, "p_zoom.png"));        var m = new ContextMenuStrip { ShowImageMargin = false, ShowCheckMargin = true }; m.Items.Add(Lang.T("今天  3:12", "Today  3:12")).Enabled = false; m.Items.Add(new ToolStripSeparator()); m.Items.Add(Lang.T("記錄…", "Records…")); m.Items.Add(new ToolStripMenuItem(Lang.T("登入時開啟", "Open at Login")) { Checked = true }); MenuLook.Style(m);
+        m.Show(-3000, -3000); var mb = new Bitmap(m.Width, m.Height); m.DrawToBitmap(mb, new Rectangle(0, 0, m.Width, m.Height)); mb.Save(Path.Combine(dir, "r_menu.png")); m.Close();
+    }
+    static int SelfTest()
+    {
+        int fail = 0;
+        Action<bool, string> check = delegate(bool ok, string what) { if (!ok) { fail++; Console.WriteLine("FAIL " + what); } };
+        var t0 = new DateTime(2026, 12, 8, 9, 0, 0);
+        var tm = new Timer2();
+        tm.Start(t0, "寫報告");
+        check(tm.Elapsed(t0.AddMinutes(90)) == 5400, "elapsed");
+        tm.Pause(t0.AddMinutes(30));
+        check(tm.Elapsed(t0.AddHours(5)) == 1800, "paused frozen");
+        tm.Resume(t0.AddMinutes(60));
+        var r = tm.Stop(t0.AddMinutes(75));
+        check(r.Seconds == 2700 && r.Name == "寫報告" && r.Start == t0, "stop rec");
+        check(Timer2.Hm(3725) == "1:02" && Timer2.Hm(0) == "0:00" && Timer2.Hm(36000) == "10:00", "Hm");
+        var back = Rec.Parse(new Rec { Start = t0, End = t0.AddHours(1), Seconds = 3600, Name = "a\tb" }.ToLine());
+        check(back != null && back.Seconds == 3600 && back.Name == "a b" && back.End == t0.AddHours(1), "roundtrip");
+        check(Rec.Parse("garbage") == null, "bad line");
+        // 游標在 x=1150，膠囊 1000~1200 縮成 100 寬：游標應仍在新範圍內、相對位置相同
+        int nl = Pill.AnchorAt(1150, 1000, 200, 100); check(nl == 1075 && nl <= 1150 && 1150 < nl + 100, "anchor shrink");
+        nl = Pill.AnchorAt(1001, 1000, 200, 400); check(nl == 999, "anchor grow");
+        var tr = new Timer2(); tr.Start(t0, "r"); tr.Reset(t0.AddMinutes(50));
+        check(tr.Elapsed(t0.AddMinutes(60)) == 600 && tr.Active, "reset running");
+        tr.Pause(t0.AddMinutes(60)); tr.Reset(t0.AddMinutes(70));
+        check(tr.Elapsed(t0.AddMinutes(90)) == 0 && tr.Paused, "reset paused");
+        Store.Dir = Path.Combine(Path.GetTempPath(), "TiMe_selftest_" + Guid.NewGuid().ToString("N"));
+        var L = new List<Rec> { r }; Store.Save(L); L.Add(back); Store.Save(L); // 第二次走 File.Replace 路徑
+        var L2 = Store.Load();
+        check(L2.Count == 2 && L2[0].Name == "寫報告" && L2[1].Seconds == 3600, "store roundtrip");
+        var tmS = new Timer2(); tmS.Start(t0, "x"); tmS.Pause(t0.AddMinutes(10)); Store.SaveState(tmS);
+        var tmL = new Timer2(); Store.LoadState(tmL);
+        check(tmL.Active && tmL.Paused && tmL.Elapsed(t0.AddDays(1)) == 600 && tmL.Name == "x", "state roundtrip");
+        Directory.Delete(Store.Dir, true);
+        Console.WriteLine(fail == 0 ? "SELFTEST OK" : "SELFTEST FAILED " + fail);
+        return fail == 0 ? 0 : 1;
+    }
+
+    [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int pid);
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+
+    [STAThread]
+    static int Main(string[] args)
+    {
+        var al = new List<string>(args); int li = al.IndexOf("--lang");
+        if (li >= 0 && li + 1 < al.Count) { Lang.Zh = al[li + 1] == "zh"; al.RemoveRange(li, 2); args = al.ToArray(); }
+        if (args.Length > 0 && args[0] == "--selftest") return SelfTest();
+        if (args.Length > 1 && args[0] == "--render") { Render(args[1]); return 0; }
+        if (args.Length > 1 && args[0] == "--demo") { Demo.Run(args[1]); return 0; }
+        bool created;
+        using (var mx = new Mutex(true, "TiMe_single_instance", out created))
+        {
+            if (!created)
+            {
+                // 已在執行：叫原本那個把面板跳出來
+                // 使用者剛點的這個程式有「搶前景」權限，先讓給原本那個，面板才不會被蓋住
+                AllowSetForegroundWindow(-1);
+                try { EventWaitHandle.OpenExisting(App.ShowEventName).Set(); } catch { }
+                return 0;
+            }
+            // 第一次執行預設開機啟動；之後尊重使用者的開關，只更新 exe 路徑
+            string mark = Path.Combine(Store.Dir, "autostart_set");
+            if (!File.Exists(mark)) { SetAutostart(true); Directory.CreateDirectory(Store.Dir); File.WriteAllText(mark, "1"); }
+            else if (IsAutostart()) SetAutostart(true);
+            SetProcessDPIAware(); // 以實際像素繪製，玻璃與文字才清晰
+            using (var sg = Graphics.FromHwnd(IntPtr.Zero)) Pill.Dpi = sg.DpiX / 96f;
+            Application.EnableVisualStyles();
+            bool boot = args.Length > 0 && args[0] == "--autostart"; // 開機自動啟動時不跳面板
+            Application.Run(new App(!boot));
+        }
+        return 0;
+    }
+}

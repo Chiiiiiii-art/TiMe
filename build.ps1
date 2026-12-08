@@ -1,0 +1,1 @@
+& C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /platform:x64 /optimize /codepage:65001 /win32icon:"$PSScriptRoot\TiMe.ico" /out:"$PSScriptRoot\TiMe.exe" "$PSScriptRoot\TiMe.cs" "$PSScriptRoot\LiquidGlass.cs" "$PSScriptRoot\Demo.cs"

@@ -1,0 +1,3 @@
+[submodule "vendor/liquid-glass-windows"]
+	path = vendor/liquid-glass-windows
+	url = https://github.com/retro7/liquid-glass-windows
