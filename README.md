@@ -29,6 +29,7 @@ Needs Windows 10 or 11 (64-bit). Nothing else to install.
 ## Build
 
 ```powershell
+git clone --recursive https://github.com/Chiiiiiii-art/TiMe
 .\build.ps1           # TiMe.exe, using the csc.exe that ships with Windows
 native\build.bat      # tiglass.dll, needs Visual Studio C++ build tools
 ```
