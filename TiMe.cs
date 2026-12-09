@@ -208,7 +208,7 @@ class Pill : Form
     LiquidGlass.Material mat; LiquidGlass.Shape shapeDefault;
     Bitmap over; bool overDirty = true; Point lastPointer; bool glassFailed;
     System.Windows.Forms.Timer frame = new System.Windows.Forms.Timer { Interval = 16 }; // 60fps：高光跟手
-    static readonly bool GlassAvailable = File.Exists(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "tiglass.dll"));
+    static readonly bool GlassAvailable = Embedded.LoadGlass() || File.Exists(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "tiglass.dll"));
     bool WantGlass { get { return GlassAvailable && !glassFailed; } }
     int M { get { return glass != null ? S(12) : 0; } } // 玻璃外留邊給陰影（透明）
     public bool IsGlass { get { return glass != null; } }
@@ -1199,6 +1199,8 @@ class App : ApplicationContext
 
         tray.Icon = MakeIcon(); tray.Text = "TiMe"; tray.ContextMenuStrip = menu; tray.Visible = true;
         tray.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) Reveal(); };
+        Updater.CheckLater(delegate(string v) { pill.BeginInvoke(new Action(delegate {
+            tray.ShowBalloonTip(4000, Lang.T("TiMe 已更新到 ", "TiMe updated to ") + v, Lang.T("下次開啟時生效。", "It takes effect next time TiMe opens."), ToolTipIcon.None); })); });
         pill.ContextMenuStrip = menu;
         pill.DoubleClickAction = delegate { if (!t.Active) StartNew(); else TogglePause(); };
         pill.OnMoved = SaveSettings;
@@ -1413,6 +1415,7 @@ class App : ApplicationContext
         int fail = 0;
         Action<bool, string> check = delegate(bool ok, string what) { if (!ok) { fail++; Console.WriteLine("FAIL " + what); } };
         var t0 = new DateTime(2026, 12, 8, 9, 0, 0);
+        check(Updater.IsNewer("1.10.0", "1.9.0") && !Updater.IsNewer("1.1.0", "1.1.0") && !Updater.IsNewer("x", "1.0.0"), "version compare");
         var tm = new Timer2();
         tm.Start(t0, "寫報告");
         check(tm.Elapsed(t0.AddMinutes(90)) == 5400, "elapsed");

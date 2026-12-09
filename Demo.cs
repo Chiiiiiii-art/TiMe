@@ -121,6 +121,7 @@ static class Demo
 
     public static void Run(string dir)
     {
+        Embedded.LoadGlass();
         Directory.CreateDirectory(dir);
         string frames = Path.Combine(dir, "frames"); Directory.CreateDirectory(frames);
         Pill.Dpi = 1f;

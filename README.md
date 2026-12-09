@@ -21,17 +21,16 @@
 
 ## Install
 
-1. Download `TiMe.exe` and `tiglass.dll` from [Releases](../../releases) and put them in one folder.
-2. Run `TiMe.exe`.
+Download `TiMe.exe` from [Releases](../../releases/latest) and run it. One file, and it updates itself.
 
-Needs Windows 10 or 11 (64-bit). Nothing else to install.
+Needs Windows 10 or 11 (64-bit).
 
 ## Build
 
 ```powershell
 git clone --recursive https://github.com/Chiiiiiii-art/TiMe
-.\build.ps1           # TiMe.exe, using the csc.exe that ships with Windows
-native\build.bat      # tiglass.dll, needs Visual Studio C++ build tools
+native\build.bat      # 1. tiglass.dll (glass renderer), needs Visual Studio C++ build tools
+.\build.ps1           # 2. TiMe.exe with tiglass.dll embedded, using the csc.exe in Windows
 ```
 
 Useful flags:
@@ -78,7 +77,6 @@ The glass renderer is [liquid-glass-windows](https://github.com/retro7/liquid-gl
 
 ### 安裝
 
-1. 從 [Releases](../../releases) 下載 `TiMe.exe` 和 `tiglass.dll`，放在同一個資料夾。
-2. 執行 `TiMe.exe`。
+從 [Releases](../../releases/latest) 下載 `TiMe.exe`，直接執行。只有一個檔案，會自動更新。
 
-需要 Windows 10 或 11（64 位元），不用另外安裝任何東西。資料存在 `%APPDATA%\TiMe\log.tsv`，不會上傳。
+需要 Windows 10 或 11（64 位元）。資料存在 `%APPDATA%\TiMe\log.tsv`，不會上傳。
