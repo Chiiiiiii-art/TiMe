@@ -1,0 +1,353 @@
+// 設定：存在 %APPDATA%\TiMe\settings.ini（key=value），加上設定面板與它用的控件。C# 5 語法。
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Windows.Forms;
+
+static class Settings
+{
+    // 外觀
+    public static string FontName = "";            // "" = 預設字體
+    public static bool Bold = true, ShowDot = true;
+    public static int TextMode;                    // 0 自動（依背景明暗）、1 深色、2 淺色
+    public static float Tint = Pill.GlassTint;     // 玻璃濃度
+    public static int Accent;                      // Accents 的索引
+    public static float Zoom = 1f;
+    // 行為
+    public static bool Mirror;                     // 左右相反：向左展開
+    public static int Seconds;                     // 0 滑過時、1 一律、2 隱藏
+    public static bool AlwaysOpen;                 // 控制按鈕一律展開
+    public static int DoubleClick;                 // 0 開始／暫停、1 開啟記錄、2 無
+    public static bool Locked, OnTop = true;
+    // 一般
+    public static int Language;                    // 0 跟隨系統、1 English、2 繁體中文
+    public static bool Notify = true, AutoUpdate = true;
+    // 位置：向右展開存左緣，向左展開存右緣（展開時固定不動的那一側）
+    public static int X, Y; public static bool HasPos;
+
+    public static readonly Color[] Accents = { Color.FromArgb(0, 122, 255), Color.FromArgb(175, 82, 222), Color.FromArgb(255, 45, 85), Color.FromArgb(255, 149, 0), Color.FromArgb(48, 176, 199), Color.FromArgb(99, 99, 102) };
+    static readonly bool SysZh = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh";
+    static string FilePath { get { return Path.Combine(Store.Dir, "settings.ini"); } }
+
+    public static void ApplyLanguage() { Lang.Zh = Language == 2 || (Language == 0 && SysZh); }
+    public static void ApplyTheme() { Theme.Accent = Accents[Math.Max(0, Math.Min(Accents.Length - 1, Accent))]; }
+
+    public static void Reset()
+    {
+        FontName = ""; Bold = true; ShowDot = true; TextMode = 0; Tint = Pill.GlassTint; Accent = 0; Zoom = 1f;
+        Mirror = false; Seconds = 0; AlwaysOpen = false; DoubleClick = 0; Locked = false; OnTop = true;
+        Language = 0; Notify = true; AutoUpdate = true;
+        ApplyTheme(); ApplyLanguage();
+    }
+
+    static string F(float v) { return v.ToString("0.###", CultureInfo.InvariantCulture); }
+    static string B(bool v) { return v ? "1" : "0"; }
+
+    public static void Save()
+    {
+        try
+        {
+            Directory.CreateDirectory(Store.Dir);
+            var sb = new StringBuilder();
+            Action<string, string> w = delegate(string k, string v) { sb.Append(k).Append('=').Append(v.Replace("\r", "").Replace("\n", "")).Append('\n'); };
+            w("font", FontName); w("bold", B(Bold)); w("dot", B(ShowDot)); w("text", TextMode.ToString()); w("tint", F(Tint)); w("accent", Accent.ToString()); w("zoom", F(Zoom));
+            w("mirror", B(Mirror)); w("seconds", Seconds.ToString()); w("alwaysopen", B(AlwaysOpen)); w("dblclick", DoubleClick.ToString()); w("locked", B(Locked)); w("ontop", B(OnTop));
+            w("language", Language.ToString()); w("notify", B(Notify)); w("autoupdate", B(AutoUpdate));
+            if (HasPos) { w("x", X.ToString()); w("y", Y.ToString()); }
+            File.WriteAllText(FilePath, sb.ToString(), new UTF8Encoding(false));
+        }
+        catch { } // 寫不進去只是下次不記得，不影響使用
+    }
+
+    static int Clamp(int v, int lo, int hi) { return Math.Max(lo, Math.Min(hi, v)); }
+    static float ClampF(float v, float lo, float hi) { return Math.Max(lo, Math.Min(hi, v)); }
+
+    public static void Load()
+    {
+        Reset();
+        try
+        {
+            var d = new Dictionary<string, string>();
+            if (File.Exists(FilePath))
+                foreach (var line in File.ReadAllLines(FilePath, Encoding.UTF8)) { int i = line.IndexOf('='); if (i > 0) d[line.Substring(0, i)] = line.Substring(i + 1); }
+            else
+            {
+                // 舊版只有 pos.txt：x,y,zoom
+                string old = Path.Combine(Store.Dir, "pos.txt");
+                if (File.Exists(old)) { var p = File.ReadAllText(old).Split(','); d["x"] = p[0]; d["y"] = p[1]; if (p.Length > 2) d["zoom"] = p[2]; }
+            }
+            Func<string, string, string> s = delegate(string k, string def) { string v; return d.TryGetValue(k, out v) ? v : def; };
+            Func<string, int, int> gi = delegate(string k, int def) { int v; return int.TryParse(s(k, null), out v) ? v : def; };
+            Func<string, float, float> gf = delegate(string k, float def) { float v; return float.TryParse(s(k, null), NumberStyles.Float, CultureInfo.InvariantCulture, out v) ? v : def; };
+            Func<string, bool, bool> gb = delegate(string k, bool def) { string v = s(k, null); return v == null ? def : v == "1"; };
+            FontName = s("font", ""); Bold = gb("bold", Bold); ShowDot = gb("dot", ShowDot);
+            TextMode = Clamp(gi("text", 0), 0, 2); Tint = ClampF(gf("tint", Tint), 0f, 0.6f); Accent = Clamp(gi("accent", 0), 0, Accents.Length - 1); Zoom = ClampF(gf("zoom", 1f), 0.6f, 3f);
+            Mirror = gb("mirror", false); Seconds = Clamp(gi("seconds", 0), 0, 2); AlwaysOpen = gb("alwaysopen", false); DoubleClick = Clamp(gi("dblclick", 0), 0, 2);
+            Locked = gb("locked", false); OnTop = gb("ontop", true);
+            Language = Clamp(gi("language", 0), 0, 2); Notify = gb("notify", true); AutoUpdate = gb("autoupdate", true);
+            int x = 0, y = 0; HasPos = int.TryParse(s("x", null), out x) && int.TryParse(s("y", null), out y);
+            if (HasPos) { X = x; Y = y; }
+        }
+        catch { }
+        ApplyTheme(); ApplyLanguage();
+    }
+}
+
+// ---- 控件 ----
+
+class Toggle : Control
+{
+    bool on; public event EventHandler Changed;
+    public bool Checked { get { return on; } set { if (on == value) return; on = value; Invalidate(); } }
+    public Toggle()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+        Size = new Size(46, 28); Cursor = Cursors.Hand; TabStop = true;
+    }
+    void Flip() { on = !on; Invalidate(); if (Changed != null) Changed(this, EventArgs.Empty); }
+    protected override void OnMouseDown(MouseEventArgs e) { Focus(); Flip(); base.OnMouseDown(e); }
+    protected override void OnKeyDown(KeyEventArgs e) { if (e.KeyCode == Keys.Space) { Flip(); e.Handled = true; } base.OnKeyDown(e); }
+    protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+    protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.Clear(Parent != null ? Parent.BackColor : Theme.Bg); g.SmoothingMode = SmoothingMode.AntiAlias;
+        var r = new RectangleF(1, 3, Width - 2, Height - 6);
+        Theme.Fill(g, r, r.Height / 2, on ? Theme.Accent : Color.FromArgb(209, 209, 214));
+        if (Focused && ShowFocusCues) using (var p = Theme.RoundRect(new RectangleF(0, 2, Width - 1, Height - 4), (Height - 4) / 2f)) using (var pen = new Pen(Color.FromArgb(150, Theme.Accent), 2f)) g.DrawPath(pen, p);
+        float d = r.Height - 4, x = on ? r.Right - d - 2 : r.Left + 2;
+        using (var br = new SolidBrush(Color.FromArgb(40, 0, 0, 0))) g.FillEllipse(br, x, r.Top + 3, d, d);
+        g.FillEllipse(Brushes.White, x, r.Top + 2, d, d);
+    }
+}
+
+class Slider : Control
+{
+    public float Min, Max, Step; public Func<float, string> Fmt; public event EventHandler Changed;
+    float val; bool drag;
+    public float Value { get { return val; } set { val = Math.Max(Min, Math.Min(Max, value)); Invalidate(); } }
+    public Slider(float min, float max, float step)
+    {
+        Min = min; Max = max; Step = step; Cursor = Cursors.Hand; Size = new Size(220, 28);
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+    }
+    float LabelW { get { return 48 * Pill.Dpi; } }
+    RectangleF Track { get { float d = Pill.Dpi; return new RectangleF(9 * d, 0, Width - LabelW - 6 * d - 18 * d, Height); } }
+    void SetFrom(int px)
+    {
+        var t = Track; float f = Math.Max(0f, Math.Min(1f, (px - t.Left) / t.Width));
+        float v = Min + f * (Max - Min); if (Step > 0) v = Min + (float)Math.Round((v - Min) / Step) * Step;
+        v = Math.Max(Min, Math.Min(Max, v));
+        if (Math.Abs(v - val) > 1e-6f) { val = v; Invalidate(); if (Changed != null) Changed(this, EventArgs.Empty); }
+    }
+    protected override void OnMouseDown(MouseEventArgs e) { drag = true; Capture = true; SetFrom(e.X); base.OnMouseDown(e); }
+    protected override void OnMouseMove(MouseEventArgs e) { if (drag) SetFrom(e.X); base.OnMouseMove(e); }
+    protected override void OnMouseUp(MouseEventArgs e) { drag = false; Capture = false; base.OnMouseUp(e); }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.Clear(Parent != null ? Parent.BackColor : Theme.Bg); g.SmoothingMode = SmoothingMode.AntiAlias;
+        float d = Pill.Dpi; var t = Track; float cy = Height / 2f, th = 4 * d, f = (val - Min) / (Max - Min), kx = t.Left + f * t.Width, kr = 9 * d;
+        Theme.Fill(g, new RectangleF(t.Left, cy - th / 2, t.Width, th), th / 2, Color.FromArgb(220, 220, 225));
+        Theme.Fill(g, new RectangleF(t.Left, cy - th / 2, kx - t.Left, th), th / 2, Theme.Accent);
+        using (var br = new SolidBrush(Color.FromArgb(45, 0, 0, 0))) g.FillEllipse(br, kx - kr, cy - kr + 1.5f * d, 2 * kr, 2 * kr);
+        g.FillEllipse(Brushes.White, kx - kr, cy - kr, 2 * kr, 2 * kr);
+        using (var pen = new Pen(Color.FromArgb(40, 0, 0, 0))) g.DrawEllipse(pen, kx - kr, cy - kr, 2 * kr, 2 * kr);
+        if (Fmt != null) using (var fnt = Theme.UI(9.5f)) TextRenderer.DrawText(g, Fmt(val), fnt, new Rectangle((int)(Width - LabelW), 0, (int)LabelW, Height), Theme.Secondary, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+    }
+}
+
+class Swatches : Control
+{
+    Color[] cols; int index; public event EventHandler Changed;
+    public int Index { get { return index; } set { index = value; Invalidate(); } }
+    public Swatches(Color[] cols)
+    {
+        this.cols = cols; Cursor = Cursors.Hand; Size = new Size(cols.Length * 32 - 6, 28);
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+    }
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        int i = (int)(e.X / (32 * Pill.Dpi)); if (i < 0 || i >= cols.Length || i == index) return;
+        index = i; Invalidate(); if (Changed != null) Changed(this, EventArgs.Empty);
+    }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.Clear(Parent != null ? Parent.BackColor : Theme.Bg); g.SmoothingMode = SmoothingMode.AntiAlias;
+        float d = Pill.Dpi, s = 22 * d;
+        for (int i = 0; i < cols.Length; i++)
+        {
+            float x = i * 32 * d + 3 * d, y = (Height - s) / 2;
+            using (var br = new SolidBrush(cols[i])) g.FillEllipse(br, x, y, s, s);
+            if (i == index) { using (var pen = new Pen(cols[i], 2f)) g.DrawEllipse(pen, x - 3 * d, y - 3 * d, s + 6 * d, s + 6 * d); Pill.DrawIcon(g, "check", x + s / 2, y + s / 2, 10 * d, Color.White); }
+        }
+    }
+}
+
+// 一張圓角白卡片，裡面一列一列的設定
+class Card : Panel
+{
+    public int Rows;
+    public Card() { DoubleBuffered = true; BackColor = Color.White; }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.Clear(Parent != null ? Parent.BackColor : Theme.Bg); g.SmoothingMode = SmoothingMode.AntiAlias;
+        var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+        Theme.Fill(g, r, 12 * Pill.Dpi, Color.White);
+        using (var p = Theme.RoundRect(r, 12 * Pill.Dpi)) using (var pen = new Pen(Theme.Line)) g.DrawPath(pen, p);
+        if (Rows > 0) using (var pen = new Pen(Theme.Line))
+            for (int i = 1; i < Rows; i++) { float y = Height * i / (float)Rows; g.DrawLine(pen, 16 * Pill.Dpi, y, Width - 16 * Pill.Dpi, y); }
+    }
+}
+
+class SettingsForm : Form
+{
+    const int W = 460, RH = 50;
+    Seg tabs; List<Panel> pages = new List<Panel>(); Action<string> changed;
+    Dictionary<string, Font> fontCache = new Dictionary<string, Font>();
+
+    public SettingsForm(Action<string> changed, Func<bool> getAuto, Action<bool> setAuto)
+    {
+        this.changed = changed;
+        FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false; MinimizeBox = false; StartPosition = FormStartPosition.CenterScreen;
+        Text = Lang.T("設定", "Settings"); ClientSize = new Size(W, 490);
+        Theme.Apply(this);
+        Controls.Add(new Label { Text = Lang.T("設定", "Settings"), Font = Theme.UI(20f, FontStyle.Bold), Left = 22, Top = 14, Width = 300, Height = 40, BackColor = Color.Transparent, UseMnemonic = false });
+        tabs = new Seg(new[] { Lang.T("外觀", "Look"), Lang.T("行為", "Behavior"), Lang.T("一般", "General") }) { Left = 22, Top = 62, Width = W - 44, Height = 32 };
+        Controls.Add(tabs);
+
+        // ---- 外觀 ----
+        Card c = NewPage();
+        var fb = Theme.Btn(FontLabel(), 0); fb.Width = 210; fb.Height = 32;
+        fb.Click += delegate { PickFont(fb); };
+        Row(c, Lang.T("字體", "Font"), fb);
+        var bold = new Toggle { Checked = Settings.Bold };
+        bold.Changed += delegate { Settings.Bold = bold.Checked; changed("style"); };
+        Row(c, Lang.T("粗體", "Bold"), bold);
+        var size = new Slider(0.6f, 3f, 0.1f) { Value = Settings.Zoom, Width = 220, Fmt = delegate(float v) { return (int)Math.Round(v * 100) + "%"; } };
+        size.Changed += delegate { Settings.Zoom = size.Value; changed("zoom"); };
+        Row(c, Lang.T("大小", "Size"), size);
+        var txt = new Seg(new[] { Lang.T("自動", "Auto"), Lang.T("深色", "Dark"), Lang.T("淺色", "Light") }) { Index = Settings.TextMode, Width = 190, Height = 30 };
+        txt.Changed += delegate { Settings.TextMode = txt.Index; changed("style"); };
+        Row(c, Lang.T("文字顏色", "Text Color"), txt);
+        var tint = new Slider(0f, 0.6f, 0.03f) { Value = Settings.Tint, Width = 220, Fmt = delegate(float v) { return (int)Math.Round(v / 0.6f * 100) + "%"; } };
+        tint.Changed += delegate { Settings.Tint = tint.Value; changed("style"); };
+        Row(c, Lang.T("玻璃濃度", "Glass Tint"), tint);
+        var acc = new Swatches(Settings.Accents) { Index = Settings.Accent };
+        acc.Changed += delegate { Settings.Accent = acc.Index; Settings.ApplyTheme(); changed("style"); Invalidate(true); };
+        Row(c, Lang.T("強調色", "Accent"), acc);
+
+        // ---- 行為 ----
+        c = NewPage();
+        var dir = new Seg(new[] { Lang.T("向右", "Right"), Lang.T("向左", "Left") }) { Index = Settings.Mirror ? 1 : 0, Width = 150, Height = 30 };
+        dir.Changed += delegate { Settings.Mirror = dir.Index == 1; changed("mirror"); };
+        Row(c, Lang.T("展開方向", "Expands Toward"), dir);
+        var open = new Seg(new[] { Lang.T("滑過時", "On Hover"), Lang.T("一律", "Always") }) { Index = Settings.AlwaysOpen ? 1 : 0, Width = 200, Height = 30 };
+        open.Changed += delegate { Settings.AlwaysOpen = open.Index == 1; changed("open"); };
+        Row(c, Lang.T("控制按鈕", "Controls"), open);
+        var sec = new Seg(new[] { Lang.T("滑過時", "On Hover"), Lang.T("一律", "Always"), Lang.T("隱藏", "Hidden") }) { Index = Settings.Seconds, Width = 270, Height = 30 };
+        sec.Changed += delegate { Settings.Seconds = sec.Index; changed("style"); };
+        Row(c, Lang.T("秒數", "Seconds"), sec);
+        var dot = new Toggle { Checked = Settings.ShowDot };
+        dot.Changed += delegate { Settings.ShowDot = dot.Checked; changed("style"); };
+        Row(c, Lang.T("狀態圓點", "Status Dot"), dot);
+        var dbl = new Seg(new[] { Lang.T("計時", "Timer"), Lang.T("記錄", "Records"), Lang.T("無", "None") }) { Index = Settings.DoubleClick, Width = 230, Height = 30 };
+        dbl.Changed += delegate { Settings.DoubleClick = dbl.Index; changed("misc"); };
+        Row(c, Lang.T("雙擊膠囊", "Double-Click"), dbl);
+        var lck = new Toggle { Checked = Settings.Locked };
+        lck.Changed += delegate { Settings.Locked = lck.Checked; changed("misc"); };
+        Row(c, Lang.T("鎖定位置", "Lock Position"), lck);
+        var top = new Toggle { Checked = Settings.OnTop };
+        top.Changed += delegate { Settings.OnTop = top.Checked; changed("top"); };
+        Row(c, Lang.T("永遠置頂", "Always on Top"), top);
+
+        // ---- 一般 ----
+        c = NewPage();
+        var lang = new Seg(new[] { Lang.T("自動", "Auto"), "English", "繁體中文" }) { Index = Settings.Language, Width = 290, Height = 30 };
+        lang.Changed += delegate { Settings.Language = lang.Index; changed("lang"); };
+        Row(c, Lang.T("語言", "Language"), lang);
+        var nt = new Toggle { Checked = Settings.Notify };
+        nt.Changed += delegate { Settings.Notify = nt.Checked; changed("misc"); };
+        Row(c, Lang.T("通知氣泡", "Notifications"), nt);
+        var up = new Toggle { Checked = Settings.AutoUpdate };
+        up.Changed += delegate { Settings.AutoUpdate = up.Checked; changed("misc"); };
+        Row(c, Lang.T("自動更新", "Auto-Update"), up);
+        var lg = new Toggle { Checked = getAuto() };
+        lg.Changed += delegate { setAuto(lg.Checked); };
+        Row(c, Lang.T("登入時開啟", "Open at Login"), lg);
+        var rs = Theme.Btn(Lang.T("還原預設值", "Restore Defaults"), 0); Theme.Fit(rs); rs.Left = 18; rs.Top = c.Bottom + 18;
+        rs.Click += delegate
+        {
+            if (Ask.Show(Lang.T("要還原預設值嗎？", "Restore defaults?"), Lang.T("所有設定會回到初始狀態，記錄不受影響。", "All settings return to their defaults. Your records aren't touched."), Lang.T("還原", "Restore"), 2, null) != null) changed("reset");
+        };
+        c.Parent.Controls.Add(rs);
+        var ver = new Label { Text = "TiMe " + Updater.Version, Font = Theme.UI(9f), ForeColor = Theme.Tertiary, BackColor = Color.Transparent, AutoSize = false, TextAlign = ContentAlignment.MiddleRight, Left = W - 18 - 140, Top = rs.Top, Width = 140, Height = rs.Height };
+        c.Parent.Controls.Add(ver);
+
+        tabs.Changed += delegate { SelectTab(tabs.Index); };
+        SelectTab(0);
+        Theme.Fit(this);
+        FormClosed += delegate { foreach (var f in fontCache.Values) f.Dispose(); fontCache.Clear(); };
+    }
+
+    public void SelectTab(int i) { tabs.Index = i; for (int k = 0; k < pages.Count; k++) pages[k].Visible = k == i; }
+
+    Card NewPage()
+    {
+        var p = new Panel { Left = 0, Top = 108, Width = W, Height = 370, BackColor = Theme.Bg };
+        var c = new Card { Left = 18, Top = 0, Width = W - 36 };
+        p.Controls.Add(c); Controls.Add(p); pages.Add(p);
+        return c;
+    }
+    static void Row(Card c, string label, Control ctl)
+    {
+        int top = c.Rows * RH; c.Rows++;
+        ctl.Left = c.Width - 16 - ctl.Width; ctl.Top = top + (RH - ctl.Height) / 2;
+        c.Controls.Add(new Label { Text = label, Font = Theme.UI(10.5f), ForeColor = Theme.Text, BackColor = Color.Transparent, AutoSize = false, UseMnemonic = false, TextAlign = ContentAlignment.MiddleLeft, Left = 16, Top = top + (RH - 24) / 2, Width = ctl.Left - 16 - 8, Height = 24 });
+        c.Controls.Add(ctl); c.Height = c.Rows * RH;
+    }
+    static string FontLabel() { return (Settings.FontName == "" ? Lang.T("預設", "Default") : Settings.FontName) + "  ▾"; }
+
+    static readonly Regex NotText = new Regex("Wingdings|Webdings|Symbol|Marlett|MDL2|Fluent Icons|Emoji|Dingbats|Bookshelf|MT Extra|HoloLens|OCR|Barcode", RegexOptions.IgnoreCase);
+    public static List<string> FontNames()
+    {
+        var l = new List<string> { "" }; // 第一項 = 預設
+        foreach (FontFamily f in FontFamily.Families)
+            if (!f.Name.StartsWith("@") && !NotText.IsMatch(f.Name) && f.IsStyleAvailable(FontStyle.Regular)) l.Add(f.Name);
+        return l;
+    }
+
+    // 下拉清單：每個字體用自己的樣子顯示，滑過就能比較
+    void PickFont(RoundBtn b)
+    {
+        var names = FontNames(); float d = Pill.Dpi;
+        var lb = new ListBox { DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = (int)(32 * d), BorderStyle = BorderStyle.None, Width = (int)(290 * d), Height = (int)(320 * d), BackColor = Color.White, IntegralHeight = false };
+        foreach (var n in names) lb.Items.Add(n);
+        lb.DrawItem += delegate(object s, DrawItemEventArgs e)
+        {
+            if (e.Index < 0) return;
+            bool sel = (e.State & DrawItemState.Selected) != 0; string n = names[e.Index];
+            e.Graphics.FillRectangle(sel ? new SolidBrush(Theme.Accent) : Brushes.White, e.Bounds);
+            Font f;
+            if (n == "") f = Theme.UI(11f);
+            else if (!fontCache.TryGetValue(n, out f)) { try { f = new Font(n, 11f); } catch { f = Theme.UI(11f); } fontCache[n] = f; }
+            string text = n == "" ? Lang.T("預設", "Default") : n;
+            TextRenderer.DrawText(e.Graphics, text, f, new Rectangle(e.Bounds.X + (int)(12 * d), e.Bounds.Y, e.Bounds.Width - (int)(24 * d), e.Bounds.Height), sel ? Color.White : Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        };
+        var dd = new ToolStripDropDown { Padding = Padding.Empty, AutoClose = true, DropShadowEnabled = true, BackColor = Color.White };
+        dd.Items.Add(new ToolStripControlHost(lb) { Margin = Padding.Empty, Padding = Padding.Empty, AutoSize = false, Size = lb.Size });
+        dd.HandleCreated += delegate { Theme.Round(dd.Handle); };
+        int cur = names.IndexOf(Settings.FontName); lb.SelectedIndex = Math.Max(0, cur); lb.TopIndex = Math.Max(0, cur - 4);
+        lb.MouseMove += delegate(object s, MouseEventArgs e) { int i = lb.IndexFromPoint(e.Location); if (i >= 0 && i != lb.SelectedIndex) lb.SelectedIndex = i; };
+        lb.MouseClick += delegate(object s, MouseEventArgs e)
+        {
+            int i = lb.IndexFromPoint(e.Location); if (i < 0) return;
+            Settings.FontName = names[i]; b.Text = FontLabel(); b.Invalidate(); dd.Close(); changed("style");
+        };
+        dd.Show(b, new Point(b.Width - lb.Width, b.Height + 4));
+    }
+}

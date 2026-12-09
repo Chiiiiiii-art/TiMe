@@ -14,6 +14,7 @@
 - **Every session logged.** Browse by day, week or month, fix a forgotten stop, and export to CSV.
 - **Survives restarts.** A running timer picks up where it left off, even after a reboot.
 - **English and Traditional Chinese.** Follows your Windows language.
+- **Settings.** Font, size, text color, glass tint, accent color, seconds, status dot, and a mirrored mode that opens toward the left. Find it under More > Settings.
 
 | Records | New timer |
 |---|---|
