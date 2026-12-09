@@ -2,7 +2,7 @@
 
 <h1 align="center">TiMe</h1>
 
-<p align="center"><b>Liquid glass timer. Always on top. Logs your hours.</b></p>
+<p align="center"><b>A floating liquid glass timer. Tracks your hours, ready out of the box.</b></p>
 
 <p align="center"><img src="docs/demo.gif" alt="TiMe demo"><br><a href="docs/demo.mp4">Watch in full HD (MP4)</a></p>
 
@@ -63,7 +63,7 @@ The glass renderer is [liquid-glass-windows](https://github.com/retro7/liquid-gl
 
 ## 中文說明
 
-**擬態玻璃計時器。永遠置頂。記錄工時。**
+**液態玻璃計時器。開箱即用，輕鬆記錄每小時。**
 
 ### 功能
 
