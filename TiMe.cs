@@ -998,7 +998,7 @@ class Seg : Control
         {
             if (i > 0 && i != index && i != index + 1) // 未選取的區段之間的細分隔線
                 using (var p = new Pen(Color.FromArgb(205, 205, 210))) g.DrawLine(p, 2 + w * i, Height * 0.3f, 2 + w * i, Height * 0.7f);
-            using (var f = Theme.UI(10f, i == index ? FontStyle.Bold : FontStyle.Regular))
+            using (var f = Theme.UI(Font.SizeInPoints, i == index ? FontStyle.Bold : FontStyle.Regular))
                 TextRenderer.DrawText(g, items[i], f, Rectangle.Round(new RectangleF(2 + w * i, 0, w, Height)), Theme.Text, Theme.Center);
         }
     }
@@ -1367,7 +1367,7 @@ class App : ApplicationContext
         Engine = new NudgeEngine(MakeCfg());
         watchTick.Interval = 5000; watchTick.Tick += delegate
         {
-            try { Run(Engine.Tick(Watch.Take(), View())); }
+            try { ncfg.EventList = Source.Today != null ? Source.Today.Events : new List<SrcEvent>(); Run(Engine.Tick(Watch.Take(), View())); }
             catch (Exception ex) { NudgeLog(ex); } // 這一拍跳過，不跳錯誤視窗
         }; watchTick.Start();
         Update();
@@ -1532,7 +1532,7 @@ class App : ApplicationContext
         RefreshRecords();
     }
     // ---- 提醒：Watch 每 5 秒一張 Snapshot → NudgeEngine → 這裡執行動作 ----
-    NudgeEngine Engine;
+    NudgeEngine Engine; NudgeCfg ncfg;
     System.Windows.Forms.Timer watchTick = new System.Windows.Forms.Timer();
     // Timer2 只有一個：娛樂段暫停工作時，把工作的計時器整個收到 held，娛樂段結束再放回（存 held.tsv，重開也接得上）
     Timer2 held;
@@ -1540,7 +1540,7 @@ class App : ApplicationContext
 
     NudgeCfg MakeCfg()
     {
-        var c = new NudgeCfg(); // shortcut: 先用預設值（工作程式空、娛樂只有 Facebook），設定頁在下一步
+        var c = ncfg = new NudgeCfg(); Settings.FillNudge(c);
         c.BestTask = delegate(string cat)
         {
             var d = Source.Today; if (d == null) return null;
@@ -1703,7 +1703,7 @@ class App : ApplicationContext
     {
         if (key == "lang" || key == "reset")
         {
-            if (key == "reset") { Settings.Reset(); pill.SetZoom(Settings.Zoom); }
+            if (key == "reset") { Settings.Reset(); Settings.FillNudge(ncfg); pill.SetZoom(Settings.Zoom); }
             Settings.ApplyLanguage(); BuildMenu(); pill.Restyle(); pill.ReassertTopmost();
             var old = setForm; var loc = old.Location; // 重開設定視窗，文字才會換語言／帶入預設值
             old.BeginInvoke(new Action(delegate { old.Close(); setForm = null; ShowSettings(); setForm.StartPosition = FormStartPosition.Manual; setForm.Location = loc; }));
@@ -1711,9 +1711,10 @@ class App : ApplicationContext
         else if (key == "zoom") pill.SetZoom(Settings.Zoom);
         else if (key == "top") pill.ReassertTopmost();
         else if (key == "source") RefreshSource();
+        else if (key == "nudge") Settings.FillNudge(ncfg);
         else if (key != "misc") pill.Restyle();
         SaveSettings();
-        if (key != "lang" && key != "top" && key != "misc" && key != "source") Peek();
+        if (key != "lang" && key != "top" && key != "misc" && key != "source" && key != "nudge") Peek();
         CheckHover(); Update();
     }
 
@@ -1813,8 +1814,12 @@ class App : ApplicationContext
         p.Preview(0, 0, Color.FromArgb(235, 235, 240), -1).Save(Path.Combine(dir, "p_P2.png"));
         p.Label = Lang.Zh ? "Facebook 今天第 4 次" : "Facebook: " + Ordinal(4) + " time today";
         p.Preview(0, 0, Color.FromArgb(235, 235, 240), -1).Save(Path.Combine(dir, "p_P3.png")); // Reset 會把語言設回系統語言，--lang 要保留
+        string sys = Environment.GetFolderPath(Environment.SpecialFolder.System);
+        SettingsForm.ListApps = delegate { return new List<OpenApp> { new OpenApp { Exe = "notepad.exe", Path = Path.Combine(sys, "notepad.exe") }, new OpenApp { Exe = "mspaint.exe", Path = Path.Combine(sys, "mspaint.exe") }, new OpenApp { Exe = "calc.exe", Path = Path.Combine(sys, "calc.exe") } }; };
+        Settings.WorkApps["notepad.exe"] = Lang.T("論文", "Thesis"); Settings.WorkApps["mspaint.exe"] = Lang.T("設計", "Design"); Settings.FunSites = new List<string> { "Facebook", "YouTube" }; Settings.FunPerDay = 3;
         var sf = new SettingsForm(delegate(string k) { }, delegate { return true; }, delegate(bool on) { });
-        for (int i = 0; i < 4; i++) { sf.SelectTab(i); snap(sf, "r_settings_" + i + ".png"); }
+        Settings.Reset(); Lang.Zh = zhNow;
+        for (int i = 0; i < 5; i++) { sf.SelectTab(i); snap(sf, "r_settings_" + i + ".png"); }
         } catch (Exception ex) { File.WriteAllText(Path.Combine(dir, "err.txt"), ex.ToString()); }
     }
     static int SelfTest()
@@ -1870,6 +1875,15 @@ class App : ApplicationContext
         Settings.Load(); check(Settings.Tint == 0.6f && Settings.Seconds == 0 && Settings.Zoom == 0.6f && Settings.Language == 2 && !Settings.Mirror, "settings clamp bad values");
         File.Delete(Path.Combine(Store.Dir, "settings.ini")); File.WriteAllText(Path.Combine(Store.Dir, "pos.txt"), "812,44,1.4");
         Settings.Load(); check(Settings.HasPos && Settings.X == 812 && Settings.Y == 44 && Math.Abs(Settings.Zoom - 1.4f) < 1e-4, "settings migrate pos.txt");
+        Settings.Reset(); Settings.WorkOn = false; Settings.WorkApps["a=b;c.exe"] = "x;y=z\\"; Settings.WorkApps["blender.exe"] = "3D";
+        Settings.IdleMin = 9; Settings.SwitchAway = false; Settings.FunOn = false; Settings.FunSites = new List<string> { "You;Tube", "a=b" }; Settings.FunMin = 7; Settings.FunPerDay = 4; Settings.Events = true; Settings.Save();
+        Settings.Reset(); Settings.Load();
+        check(!Settings.WorkOn && Settings.WorkApps.Count == 2 && Settings.WorkApps["a=b;c.exe"] == "x;y=z\\" && Settings.WorkApps["blender.exe"] == "3D" && Settings.IdleMin == 9 && !Settings.SwitchAway && !Settings.FunOn
+            && Settings.FunSites.Count == 2 && Settings.FunSites[0] == "You;Tube" && Settings.FunSites[1] == "a=b" && Settings.FunMin == 7 && Settings.FunPerDay == 4 && Settings.Events, "settings roundtrip reminders");
+        File.WriteAllText(Path.Combine(Store.Dir, "settings.ini"), "idlemin=999" + (char)10 + "funmin=0" + (char)10 + "funperday=99");
+        Settings.Load(); check(Settings.IdleMin == 120 && Settings.FunMin == 1 && Settings.FunPerDay == 50, "settings clamp reminders high");
+        File.WriteAllText(Path.Combine(Store.Dir, "settings.ini"), "idlemin=0" + (char)10 + "funmin=500" + (char)10 + "funperday=-3");
+        Settings.Load(); check(Settings.IdleMin == 1 && Settings.FunMin == 120 && Settings.FunPerDay == 0 && Settings.WorkOn && Settings.FunOn && Settings.FunSites.Count == 1, "settings clamp reminders low and defaults");
         Settings.Reset();
         // 版面：向右展開，按鈕由左而右、都在時間右邊；向左展開則完全鏡射、都在時間左邊，且都在膠囊內
         var lp = new Pill(); lp.SetZoom(1f); lp.Seconds = 3725;

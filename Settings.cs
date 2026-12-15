@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
@@ -28,6 +29,11 @@ static class Settings
     // 一般
     public static int Language;                    // 0 跟隨系統、1 English、2 繁體中文
     public static bool Notify = true, AutoUpdate = true;
+    // 提醒
+    public static Dictionary<string, string> WorkApps = new Dictionary<string, string>(); // exe(小寫) -> 類別
+    public static bool WorkOn = true, SwitchAway = true, FunOn = true, Events;
+    public static int IdleMin = 5, FunMin = 5, FunPerDay; // FunPerDay 0 = 關
+    public static List<string> FunSites = new List<string> { "Facebook" };
     // 位置：向右展開存左緣，向左展開存右緣（展開時固定不動的那一側）
     public static int X, Y; public static bool HasPos;
 
@@ -43,7 +49,31 @@ static class Settings
         FontName = ""; Bold = true; ShowDot = true; TextMode = 0; Tint = Pill.GlassTint; Accent = 0; Zoom = 1f;
         Mirror = false; Seconds = 0; AlwaysOpen = false; DoubleClick = 0; Locked = false; OnTop = true;
         Language = 0; Notify = true; AutoUpdate = true;
+        WorkApps = new Dictionary<string, string>(); WorkOn = true; SwitchAway = true; FunOn = true; Events = false; IdleMin = 5; FunMin = 5; FunPerDay = 0; FunSites = new List<string> { "Facebook" };
         ApplyTheme(); ApplyLanguage();
+    }
+
+    // 清單用 ; 分隔、key=值 用 = 分隔；值裡的 \ ; = 以反斜線跳脫
+    static string Esc(string v) { return v.Replace("\\", "\\\\").Replace(";", "\\;").Replace("=", "\\="); }
+    static List<string> SplitEsc(string s, char sep)
+    {
+        var res = new List<string>(); var cur = new StringBuilder();
+        for (int i = 0; i < s.Length; i++)
+        {
+            if (s[i] == '\\' && i + 1 < s.Length) { cur.Append(s[i]).Append(s[i + 1]); i++; }
+            else if (s[i] == sep) { res.Add(cur.ToString()); cur.Length = 0; }
+            else cur.Append(s[i]);
+        }
+        res.Add(cur.ToString()); return res;
+    }
+    static string Unesc(string v) { return Regex.Replace(v, @"\\(.)", "$1"); }
+
+    // 把設定帶進提醒引擎（BestTask 不動）；關掉的項目用空清單
+    public static void FillNudge(NudgeCfg c)
+    {
+        c.WorkApps = WorkOn ? new Dictionary<string, string>(WorkApps) : new Dictionary<string, string>();
+        c.IdleMin = IdleMin; c.SwitchAway = SwitchAway; c.FunSites = FunOn ? new List<string>(FunSites) : new List<string>();
+        c.FunMin = FunMin; c.FunPerDay = FunPerDay; c.Events = Events;
     }
 
     static string F(float v) { return v.ToString("0.###", CultureInfo.InvariantCulture); }
@@ -59,6 +89,10 @@ static class Settings
             w("font", FontName); w("bold", B(Bold)); w("dot", B(ShowDot)); w("text", TextMode.ToString()); w("tint", F(Tint)); w("accent", Accent.ToString()); w("zoom", F(Zoom));
             w("mirror", B(Mirror)); w("seconds", Seconds.ToString()); w("alwaysopen", B(AlwaysOpen)); w("dblclick", DoubleClick.ToString()); w("locked", B(Locked)); w("ontop", B(OnTop));
             w("sourceurl", SourceUrl); w("sourcetoken", SourceToken); w("language", Language.ToString()); w("notify", B(Notify)); w("autoupdate", B(AutoUpdate));
+            var wa = new List<string>(); foreach (var kv in WorkApps) wa.Add(Esc(kv.Key) + "=" + Esc(kv.Value));
+            var fs = new List<string>(); foreach (var f in FunSites) fs.Add(Esc(f));
+            w("workon", B(WorkOn)); w("workapps", string.Join(";", wa.ToArray())); w("idlemin", IdleMin.ToString()); w("switchaway", B(SwitchAway));
+            w("funon", B(FunOn)); w("funsites", string.Join(";", fs.ToArray())); w("funmin", FunMin.ToString()); w("funperday", FunPerDay.ToString()); w("events", B(Events));
             if (HasPos) { w("x", X.ToString()); w("y", Y.ToString()); }
             File.WriteAllText(FilePath, sb.ToString(), new UTF8Encoding(false));
         }
@@ -91,6 +125,15 @@ static class Settings
             Mirror = gb("mirror", false); Seconds = Clamp(gi("seconds", 0), 0, 2); AlwaysOpen = gb("alwaysopen", false); DoubleClick = Clamp(gi("dblclick", 0), 0, 2);
             Locked = gb("locked", false); OnTop = gb("ontop", true);
             Language = Clamp(gi("language", 0), 0, 2); Notify = gb("notify", true); AutoUpdate = gb("autoupdate", true);
+            WorkOn = gb("workon", true); SwitchAway = gb("switchaway", true); FunOn = gb("funon", true); Events = gb("events", false);
+            IdleMin = Clamp(gi("idlemin", 5), 1, 120); FunMin = Clamp(gi("funmin", 5), 1, 120); FunPerDay = Clamp(gi("funperday", 0), 0, 50);
+            WorkApps = new Dictionary<string, string>();
+            foreach (var part in SplitEsc(s("workapps", ""), ';'))
+            {
+                var kv = SplitEsc(part, '='); if (kv.Count != 2) continue;
+                string exe = Unesc(kv[0]).Trim().ToLowerInvariant(), cat = Unesc(kv[1]).Trim(); if (exe != "" && cat != "") WorkApps[exe] = cat;
+            }
+            if (s("funsites", null) != null) { FunSites = new List<string>(); foreach (var part in SplitEsc(s("funsites", ""), ';')) { string v = Unesc(part).Trim(); if (v != "") FunSites.Add(v); } }
             int x = 0, y = 0; HasPos = int.TryParse(s("x", null), out x) && int.TryParse(s("y", null), out y);
             if (HasPos) { X = x; Y = y; }
         }
@@ -218,7 +261,7 @@ class SettingsForm : Form
         Text = Lang.T("設定", "Settings"); ClientSize = new Size(W, 490);
         Theme.Apply(this);
         Controls.Add(new Label { Text = Lang.T("設定", "Settings"), Font = Theme.UI(20f, FontStyle.Bold), Left = 22, Top = 14, Width = 300, Height = 40, BackColor = Color.Transparent, UseMnemonic = false });
-        tabs = new Seg(new[] { Lang.T("外觀", "Look"), Lang.T("行為", "Behavior"), Lang.T("一般", "General"), Lang.T("任務來源", "Task Source") }) { Left = 22, Top = 62, Width = W - 44, Height = 32 };
+        tabs = new Seg(new[] { Lang.T("外觀", "Look"), Lang.T("行為", "Behavior"), Lang.T("一般", "General"), Lang.T("提醒", "Reminders"), Lang.T("任務來源", "Task Source") }) { Left = 22, Top = 62, Width = W - 44, Height = 32, Font = Theme.UI(9f) };
         Controls.Add(tabs);
 
         // ---- 外觀 ----
@@ -289,6 +332,10 @@ class SettingsForm : Form
         var ver = new Label { Text = "TiMe " + Updater.Version, Font = Theme.UI(9f), ForeColor = Theme.Tertiary, BackColor = Color.Transparent, AutoSize = false, TextAlign = ContentAlignment.MiddleRight, Left = W - 18 - 140, Top = rs.Top, Width = 140, Height = rs.Height };
         c.Parent.Controls.Add(ver);
 
+        // ---- 提醒 ----
+        if (Settings.WorkOn) apps = ListApps();
+        BuildReminders();
+
         // ---- 任務來源 ----
         c = NewPage();
         Func<string, bool, RoundField> fld = delegate(string val, bool secret)
@@ -315,15 +362,114 @@ class SettingsForm : Form
 
         tabs.Changed += delegate { SelectTab(tabs.Index); };
         SelectTab(0);
-        Theme.Fit(this);
+        Theme.Fit(this); fitted = true;
+        FormClosed += delegate { foreach (var im in icons) im.Dispose(); icons.Clear(); };
         FormClosed += delegate { foreach (var f in fontCache.Values) f.Dispose(); fontCache.Clear(); };
+    }
+
+    // ---- 提醒頁：開關展開時整張卡片重排（列高一致，分隔線才對得齊）----
+    public static Func<List<OpenApp>> ListApps = Watch.OpenApps;
+    Card rc; List<OpenApp> apps = new List<OpenApp>(); List<Image> icons = new List<Image>(); bool fitted;
+
+    static Control Mins(int val, string unit, string placeholder, int lo, int hi, Action<int> set)
+    {
+        var box = new Panel { Width = 130, Height = 32, BackColor = Color.White };
+        var rf = new RoundField { Left = 0, Top = 0, Width = 60, Height = 32, Font = Theme.UI(10f), Placeholder = placeholder };
+        rf.Box.Text = val == 0 && placeholder != null ? "" : val.ToString(); rf.Box.TextAlign = HorizontalAlignment.Center;
+        Action commit = delegate
+        {
+            int v; if (rf.Box.Text.Trim() == "" && lo == 0) v = 0; else if (!int.TryParse(rf.Box.Text.Trim(), out v)) return;
+            set(Math.Max(lo, Math.Min(hi, v)));
+        };
+        rf.Box.TextChanged += delegate { commit(); };
+        rf.Box.Leave += delegate { int v; if (int.TryParse(rf.Box.Text.Trim(), out v)) { v = Math.Max(lo, Math.Min(hi, v)); rf.Box.Text = v == 0 && placeholder != null ? "" : v.ToString(); } };
+        box.Controls.Add(rf);
+        box.Controls.Add(new Label { Text = unit, Font = Theme.UI(10f), ForeColor = Theme.Secondary, BackColor = Color.White, AutoSize = false, UseMnemonic = false, Left = 66, Top = 0, Width = 64, Height = 32, TextAlign = ContentAlignment.MiddleLeft });
+        return box;
+    }
+
+    void Mark() { changed("nudge"); }
+
+    void BuildReminders()
+    {
+        if (rc == null) rc = NewPage();
+        var c = rc;
+        c.Left = 18; c.Top = 0; c.Width = W - 56; // 留出捲軸 c.Rows = 0; c.Height = 0;
+        foreach (Control k in new List<Control>(c.Controls.Cast<Control>())) { c.Controls.Remove(k); k.Dispose(); }
+        foreach (var im in icons) im.Dispose(); icons.Clear();
+
+        var wk = new Toggle { Checked = Settings.WorkOn };
+        wk.Changed += delegate { Settings.WorkOn = wk.Checked; if (wk.Checked) apps = ListApps(); Mark(); BeginInvoke(new Action(BuildReminders)); };
+        Row(c, Lang.T("開工作程式時", "When a Work App Opens"), wk);
+        if (Settings.WorkOn)
+        {
+            var cats = new List<string>(); if (Source.Today != null) cats.AddRange(Source.Today.Cats);
+            foreach (var v in Settings.WorkApps.Values) if (!cats.Contains(v)) cats.Add(v);
+            var list = new List<OpenApp>(apps);
+            foreach (var kv in Settings.WorkApps) { bool has = false; foreach (var a in list) if (a.Exe == kv.Key) has = true; if (!has) list.Add(new OpenApp { Exe = kv.Key }); }
+            foreach (var a in list)
+            {
+                string exe = a.Exe;
+                var cb = new RoundField { Width = 150, Height = 32, Font = Theme.UI(10f), Placeholder = Lang.T("關", "Off") };
+                string cur; cb.Box.Text = Settings.WorkApps.TryGetValue(exe, out cur) ? cur : "";
+                cb.Box.TextChanged += delegate
+                {
+                    string v = cb.Box.Text.Trim();
+                    if (v == "") Settings.WorkApps.Remove(exe); else Settings.WorkApps[exe] = v;
+                    Mark();
+                };
+                var arrow = new Label { Text = "▾", Font = Theme.UI(10f), ForeColor = Theme.Secondary, BackColor = Color.White, AutoSize = false, TextAlign = ContentAlignment.MiddleCenter, Left = 126, Top = 4, Width = 22, Height = 24, Cursor = Cursors.Hand };
+                arrow.Click += delegate // 選單：關＋類別；也可以直接在欄位打新類別
+                {
+                    var m = new ContextMenuStrip { ShowImageMargin = false }; MenuLook.Style(m);
+                    m.Items.Add(Lang.T("關", "Off")).Click += delegate { cb.Box.Text = ""; };
+                    foreach (var ct in cats) { string name = ct; m.Items.Add(name).Click += delegate { cb.Box.Text = name; }; }
+                    m.Show(arrow, new Point(arrow.Width - m.Width, arrow.Height + 4));
+                };
+                cb.Controls.Add(arrow); arrow.BringToFront();
+                Row(c, exe.EndsWith(".exe") ? exe.Substring(0, exe.Length - 4) : exe, cb);
+                var lbl = (Label)c.Controls[c.Controls.Count - 2]; lbl.Left += 28; lbl.Width -= 28;
+                var pb = new PictureBox { Left = 16, Top = lbl.Top - 1, Width = 24, Height = 24, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Transparent };
+                try { if (a.Path != "") { using (var ic = Icon.ExtractAssociatedIcon(a.Path)) { var bm = ic.ToBitmap(); icons.Add(bm); pb.Image = bm; } } } catch { }
+                c.Controls.Add(pb);
+            }
+        }
+
+        Row(c, Lang.T("離開座位", "When I Step Away"), Mins(Settings.IdleMin, Lang.T("分鐘", "min"), null, 1, 120, delegate(int v) { Settings.IdleMin = v; Mark(); }));
+        var sw = new Toggle { Checked = Settings.SwitchAway };
+        sw.Changed += delegate { Settings.SwitchAway = sw.Checked; Mark(); };
+        Row(c, Lang.T("切到其他程式", "When I Switch Away"), sw);
+
+        var fn = new Toggle { Checked = Settings.FunOn };
+        fn.Changed += delegate { Settings.FunOn = fn.Checked; Mark(); BeginInvoke(new Action(BuildReminders)); };
+        Row(c, Lang.T("娛樂網站", "Distracting Sites"), fn);
+        if (Settings.FunOn)
+        {
+            var sites = new RoundField { Width = 230, Height = 32, Font = Theme.UI(10f) };
+            sites.Box.Text = string.Join("; ", Settings.FunSites.ToArray());
+            sites.Box.TextChanged += delegate
+            {
+                var l = new List<string>(); foreach (var p in sites.Box.Text.Split(';')) if (p.Trim() != "") l.Add(p.Trim());
+                Settings.FunSites = l; Mark();
+            };
+            Row(c, Lang.T("網站", "Sites"), sites);
+            Row(c, Lang.T("每次", "Per Visit"), Mins(Settings.FunMin, Lang.T("分鐘", "min"), null, 1, 120, delegate(int v) { Settings.FunMin = v; Mark(); }));
+            Row(c, Lang.T("每天", "Per Day"), Mins(Settings.FunPerDay, Lang.T("次", "times"), Lang.T("關", "Off"), 0, 50, delegate(int v) { Settings.FunPerDay = v; Mark(); }));
+        }
+
+        var ev = new Toggle { Checked = Settings.Events };
+        ev.Changed += delegate { Settings.Events = ev.Checked; Mark(); };
+        Row(c, Lang.T("行程開始", "When an Event Starts"), ev);
+
+        if (fitted && Pill.Dpi != 1f) c.Scale(new SizeF(Pill.Dpi, Pill.Dpi));
+        c.Invalidate();
     }
 
     public void SelectTab(int i) { tabs.Index = i; for (int k = 0; k < pages.Count; k++) pages[k].Visible = k == i; }
 
     Card NewPage()
     {
-        var p = new Panel { Left = 0, Top = 108, Width = W, Height = 370, BackColor = Theme.Bg };
+        var p = new Panel { Left = 0, Top = 108, Width = W, Height = 370, BackColor = Theme.Bg, AutoScroll = true };
         var c = new Card { Left = 18, Top = 0, Width = W - 36 };
         p.Controls.Add(c); Controls.Add(p); pages.Add(p);
         return c;

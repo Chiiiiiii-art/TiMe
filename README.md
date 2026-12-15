@@ -13,6 +13,8 @@
 - **Hover to control.** Start, pause, reset, finish or discard. No shortcuts to learn.
 - **Every session logged.** Browse by day, week or month, fix a forgotten stop, and export to CSV.
 - **Survives restarts.** A running timer picks up where it left off, even after a reboot.
+- **Tasks, not just timers.** Connect a task source and today's tasks are one tap away, grouped by category. Finished sessions write their time back on their own. See [docs/task-source.md](docs/task-source.md).
+- **Gentle reminders.** A quiet nudge when you open a work app, step away, drift off, linger on a distracting site, or an event begins. Each one is optional.
 - **English and Traditional Chinese.** Follows your Windows language.
 - **Settings.** Font, size, text color, glass tint, accent color, seconds, status dot, and a mirrored mode that opens toward the left. Find it under More > Settings.
 
@@ -49,7 +51,7 @@ To turn the `--demo` frames into a video, run `ffmpeg -framerate 30 -i C:\out\fr
 
 ## Your data
 
-Sessions are saved to `%APPDATA%\TiMe\log.tsv`, a tab-separated file. Nothing leaves your machine.
+Sessions are saved to `%APPDATA%\TiMe\log.tsv`, a tab-separated file. Nothing leaves your machine unless you connect a task source.
 
 ## Credits
 
@@ -72,6 +74,8 @@ The glass renderer is [liquid-glass-windows](https://github.com/retro7/liquid-gl
 - **滑過就能操作**：開始、暫停、重設、完成、捨棄，不用記快捷鍵。
 - **每段都有記錄**：依日、週、月檢視，忘了停可以補改，也能匯出 CSV。
 - **重開機不中斷**：計時中關閉或重開機，下次接著算。
+- **任務，不只是計時**：連上任務來源，今天的任務依類別排好，點一下就開始。完成的時間會自動寫回。詳見 [docs/task-source.md](docs/task-source.md)。
+- **輕聲提醒**：開啟工作程式、離開座位、分心、停留在娛樂網站太久、行程開始時，輕輕提醒一下。每一項都能關。
 - **繁中與英文**：跟著 Windows 語言切換。
 
 ![記錄](docs/records-zh.png)
@@ -80,4 +84,4 @@ The glass renderer is [liquid-glass-windows](https://github.com/retro7/liquid-gl
 
 從 [Releases](../../releases/latest) 下載 `TiMe.exe`，直接執行。只有一個檔案，會自動更新。
 
-需要 Windows 10 或 11（64 位元）。資料存在 `%APPDATA%\TiMe\log.tsv`，不會上傳。
+需要 Windows 10 或 11（64 位元）。資料存在 `%APPDATA%\TiMe\log.tsv`，除非你連上任務來源，否則不會上傳。

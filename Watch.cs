@@ -1,7 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+
+class OpenApp { public string Exe = "", Path = ""; }
 
 // 看前景視窗、閒置秒數、安靜狀態，給提醒引擎一張 Snapshot。視窗標題只留在記憶體
 static class Watch
@@ -12,6 +15,38 @@ static class Watch
     [StructLayout(LayoutKind.Sequential)] struct LastInput { public uint Size, Time; }
     [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput li);
     [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
+
+    delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc p, IntPtr l);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr h);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLong")] static extern int GetWindowLong(IntPtr h, int i);
+
+    // 目前開著的視窗屬於哪些程式（只取 exe 名與路徑，視窗標題不保留）
+    public static List<OpenApp> OpenApps()
+    {
+        var res = new List<OpenApp>(); var seen = new HashSet<string>();
+        int me = Process.GetCurrentProcess().Id;
+        EnumWindows(delegate(IntPtr h, IntPtr l)
+        {
+            try
+            {
+                if (!IsWindowVisible(h) || GetWindow(h, 4) != IntPtr.Zero || GetWindowTextLength(h) == 0 || (GetWindowLong(h, -20) & 0x80) != 0) return true; // 要有標題、無擁有者、非工具視窗
+                uint pid; GetWindowThreadProcessId(h, out pid);
+                if (pid == 0 || pid == me) return true;
+                using (var p = Process.GetProcessById((int)pid))
+                {
+                    string exe = (p.ProcessName + ".exe").ToLowerInvariant(); if (!seen.Add(exe)) return true;
+                    string path = ""; try { path = p.MainModule.FileName; } catch { } // 系統程式拿不到路徑，只是沒有圖示
+                    res.Add(new OpenApp { Exe = exe, Path = path });
+                }
+            }
+            catch { }
+            return true;
+        }, IntPtr.Zero);
+        return res;
+    }
 
     static readonly string[] Browsers = { "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe" };
 
