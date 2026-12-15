@@ -1380,7 +1380,12 @@ class App : ApplicationContext
         Engine = new NudgeEngine(MakeCfg());
         watchTick.Interval = 5000; watchTick.Tick += delegate
         {
-            try { ncfg.EventList = Source.Today != null ? Source.Today.Events : new List<SrcEvent>(); Run(Engine.Tick(Watch.Take(), View())); }
+            try
+            {
+                ncfg.EventList = Source.Today != null ? Source.Today.Events : new List<SrcEvent>(); Engine.Hold = Bubble.Hovered;
+                Run(Engine.Tick(Watch.Take(), View()));
+                if (t.Active && t.Kind == "fun") Store.SaveState(t); // 讓重開機時 StateTime 反映最後一次還在娛樂
+            }
             catch (Exception ex) { NudgeLog(ex); } // 這一拍跳過，不跳錯誤視窗
         }; watchTick.Start();
         Update();
@@ -1513,7 +1518,7 @@ class App : ApplicationContext
         t.Start(DateTime.Now, site, "", "", -1, "fun"); Store.SaveState(t); Update(); RefreshRecords();
     }
     // 任務來源都在背景執行緒，不擋介面
-    void RefreshSource() { if (Source.Enabled) System.Threading.ThreadPool.QueueUserWorkItem(delegate { Source.Refresh(); Source.Flush(); }); }
+    void RefreshSource() { if (Source.Enabled) System.Threading.ThreadPool.QueueUserWorkItem(delegate { Source.Refresh(); Source.Flush(); }); else Source.Today = null; }
     void ReportRec(Rec r)
     {
         Source.Report(r);

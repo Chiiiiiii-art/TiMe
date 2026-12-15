@@ -90,7 +90,11 @@ class Bubble : Sheet
         int h = Hit(e.Location); if (h == hot) return;
         hot = h; Cursor = h >= 0 ? Cursors.Hand : Cursors.Default; Invalidate();
     }
-    protected override void OnMouseLeave(EventArgs e) { hot = -1; Invalidate(); base.OnMouseLeave(e); }
+    public static bool Hovered { get { return cur != null && !cur.IsDisposed && cur.over; } }
+    bool over;
+    // 游標在氣泡上不收；離開後留 3 秒（比引擎兩拍的判定誤差短，確保引擎不會比氣泡早放棄）
+    protected override void OnMouseEnter(EventArgs e) { over = true; hide.Stop(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { over = false; hot = -1; Invalidate(); hide.Interval = 3000; hide.Stop(); hide.Start(); base.OnMouseLeave(e); }
     protected override void OnMouseUp(MouseEventArgs e)
     {
         int h = e.Button == MouseButtons.Left ? Hit(e.Location) : -1;

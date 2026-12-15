@@ -39,6 +39,7 @@ class NudgeEngine
     // 切走
     DateTime awayStart; bool awayOn, p2Done;
 
+    public bool Hold; // 氣泡被游標壓著時由 Pill 設定
     public NudgeEngine(NudgeCfg c) { this.c = c; }
 
     static int Pri(string id)
@@ -69,6 +70,7 @@ class NudgeEngine
     {
         o = new List<NAction>();
         double dt = prev == default(DateTime) ? 0 : (s.Now - prev).TotalSeconds;
+        if (pend != null && Hold) pendAt = s.Now; // 游標在氣泡上：不計入不理它
         if (pend != null && (s.Now - pendAt).TotalSeconds >= 8) Ignored();
         if (s.Now.Date != funDay) { funDay = s.Now.Date; funCount = 0; }
         string exe = (s.Exe ?? "").ToLowerInvariant();
@@ -91,7 +93,7 @@ class NudgeEngine
         string site = null;
         if (s.Browser)
             foreach (var f in c.FunSites) if (f != workSite && s.Title.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0) { site = f; break; }
-        if (site != null)
+        if (site != null && (fun || !(t.Active && t.Paused && t.Kind == "work"))) // 手動暫停的工作不開娛樂段
         {
             if (!fun)
             {
@@ -105,7 +107,7 @@ class NudgeEngine
             if (!n4Done && (s.Now - funStart).TotalSeconds >= c.FunMin * 60)
                 n4Done = Bubble(s, funPaused ? "N4" : "N4b", funSite + "|" + c.FunMin + "|" + (funPaused ? pausedTask : ""), 0, s.Now);
         }
-        else if (fun && (s.Now - funLast).TotalSeconds >= 60) EndFun(false, s.Now);
+        else if (fun && (s.Now - funLast).TotalSeconds >= 60) EndFun(false, funLast); // 結束在最後一次看到網站的時間
 
         // N1：工作程式前景、有在操作、未計時
         if (c.WorkApps != null && c.WorkApps.ContainsKey(exe))
@@ -152,9 +154,10 @@ class NudgeEngine
         }
 
         // 行程：開始時間落在這一拍內、未計時
+        DateTime lo = prev == default(DateTime) ? s.Now : (prev > s.Now.AddSeconds(-30) ? prev : s.Now.AddSeconds(-30)); // (上一拍, 現在]；第一拍不補發、睡醒不補舊行程
         if (c.Events && c.EventList != null && !t.Active)
             foreach (var e in c.EventList)
-                if (e.Start > s.Now.AddSeconds(-5) && e.Start <= s.Now && Bubble(s, "N5", e.Title, 0, e.Start)) n5Arg = e.Title;
+                if (e.Start > lo && e.Start <= s.Now && Bubble(s, "N5", e.Title, 0, e.Start)) n5Arg = e.Title;
 
         prev = s.Now;
         return o;
@@ -282,16 +285,30 @@ class NudgeEngine
         r.T.Kind = "fun";
         g = r.Run(300);
         check(Count(g, Act.Bubble, "N4") == 1 && g.First(x => x.A == Act.Bubble).Arg == "Facebook|5|t1", "nudge N4 once");
-        r.S.Title = "Inbox"; r.S.Exe = "chrome.exe";
+        DateTime funLastT = r.S.Now; r.S.Title = "Inbox"; r.S.Exe = "chrome.exe";
         g = r.Run(55);
         check(g.Count == 0, "nudge fun leave 59 s");
         g = r.Step(5);
-        check(g.Count == 2 && g[0].A == Act.EndFun && g[1].A == Act.ResumeWork, "nudge fun leave 60 s resumes");
+        check(g.Count == 2 && g[0].A == Act.EndFun && g[1].A == Act.ResumeWork && g[0].At == funLastT, "nudge fun leave 60 s resumes, ends at last fun tick");
 
         // 娛樂：沒在計時
         r = new Rig(Cfg()); r.S.Browser = true; r.S.Title = "Facebook"; g = r.Run(60);
         r.S.Title = "x"; r.Run(60);
         check(Count(r.Got, Act.StartFun, null) == 1 && Count(r.Got, Act.EndFun, null) == 1 && Count(r.Got, Act.Bubble, null) == 0 && Count(r.Got, Act.ResumeWork, null) == 0, "nudge fun idle");
+
+        // 手動暫停的工作遇到娛樂網站：不開娛樂段、不算次數
+        var pc = Cfg(); pc.FunPerDay = 1; r = new Rig(pc); r.T.Active = true; r.T.Paused = true; r.S.Browser = true; r.S.Title = "Facebook";
+        check(r.Run(30).Count == 0, "nudge manual-paused work no fun");
+        r.T.Active = false; g = r.Step(5);
+        check(Count(g, Act.StartFun, null) == 1 && Count(g, Act.PillText, null) == 0, "nudge fun count not consumed while paused");
+        // 氣泡被 hover 時不判定為不理它
+        r = new Rig(Cfg()); r.T.Active = true; r.S.IdleSec = 4000; r.Step(5); r.S.IdleSec = 0; r.Step(5);
+        r.E.Hold = true; r.Run(60);
+        check(Count(r.Got, Act.StopAt, null) == 0, "nudge hovered bubble not ignored");
+        r.E.Hold = false; r.Run(5);
+        check(Count(r.Got, Act.StopAt, null) == 0, "nudge hover leave restarts wait");
+        r.Run(5);
+        check(Count(r.Got, Act.StopAt, null) == 1, "nudge ignored after leave");
 
         // 手動改動後不自動繼續
         r = new Rig(Cfg()); r.T.Active = true; r.S.Browser = true; r.S.Title = "Facebook"; r.Step(5);
@@ -346,7 +363,8 @@ class NudgeEngine
         r.S.Browser = false; r.S.Exe = "x.exe"; r.S.IdleSec = 1200; r.Step(5); r.S.IdleSec = 0;
         check(Count(r.Run(10), Act.Bubble, null) == 0, "nudge no idle during fun");
         // N5 開始計時帶行程標題
-        var fc = Cfg(); fc.Events = true; r = new Rig(fc); fc.EventList.Add(new SrcEvent { Start = r.S.Now, Title = "課" }); r.Step(0);
+        var fc = Cfg(); fc.Events = true; r = new Rig(fc); fc.EventList.Add(new SrcEvent { Start = r.S.Now, Title = "課" });
+        r.Step(-5); r.Step(5);
         g = r.E.Answer("N5", true); check(g.Count == 1 && g[0].Arg == "課", "nudge N5 start carries title");
 
         // 切走
@@ -358,10 +376,16 @@ class NudgeEngine
 
         // 行程
         var ec = Cfg(); ec.Events = true; r = new Rig(ec); ec.EventList.Add(new SrcEvent { Start = r.S.Now, Title = "會議" });
-        g = r.Step(0);
+        r.Step(-5); g = r.Step(5);
         check(Count(g, Act.Bubble, "N5") == 1 && g[0].Arg == "會議", "nudge N5");
-        r = new Rig(ec); r.S.Now = ec.EventList[0].Start; r.T.Active = true;
-        check(r.Step(0).Count == 0, "nudge N5 not when timing");
+        r = new Rig(ec); r.S.Now = ec.EventList[0].Start; r.T.Active = true; r.Step(-5);
+        check(r.Step(5).Count == 0, "nudge N5 not when timing");
+        // 拍距 7 秒（Modal 或延遲）仍恰好觸發一次；第一拍不補發
+        r = new Rig(ec); r.S.Now = ec.EventList[0].Start.AddSeconds(-3); r.Step(0);
+        g = r.Step(7); g.AddRange(r.Step(5));
+        check(Count(g, Act.Bubble, "N5") == 1, "nudge N5 fires once across 7 s tick gap");
+        r = new Rig(ec); r.S.Now = ec.EventList[0].Start;
+        check(r.Step(0).Count == 0, "nudge N5 skips first tick");
 
         // 每天次數
         var dc = Cfg(); dc.FunPerDay = 3; r = new Rig(dc); r.S.Browser = true;
