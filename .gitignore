@@ -9,3 +9,6 @@ vendor/liquid-glass-windows/build/
 
 # Local tooling
 .claude/
+
+# 私人規格與計畫，不公開
+docs/superpowers/
