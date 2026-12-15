@@ -773,13 +773,13 @@ static class Ask
             int ly = 0, rw = W - 2 * P - 30; // 預留捲軸寬度
             foreach (var g in groups)
             {
-                if (g.Value.Count == 0) { list.Controls.Add(new Label { Text = g.Key, Font = Theme.UI(10f, FontStyle.Bold), ForeColor = Theme.Text, BackColor = Color.Transparent, UseMnemonic = false, Left = 0, Top = ly, Width = rw, Height = 22 }); ly += 24; continue; }
+                if (g.Value.Count == 0) { list.Controls.Add(new Label { Text = g.Key, Font = Theme.UI(9f), ForeColor = Theme.Tertiary, BackColor = Color.Transparent, UseMnemonic = false, Left = 0, Top = ly, Width = rw, Height = 22 }); ly += 24; continue; }
                 if (g.Key != "") { list.Controls.Add(new CatLabel(g.Key, Pill.CatColor(g.Key)) { Left = 0, Top = ly, Width = rw, Height = 20 }); ly += 22; }
                 foreach (var tk in g.Value)
                 {
-                    var task = tk; var row = new TaskRow(task.Title) { Left = 0, Top = ly, Width = rw, Height = 30 };
+                    var task = tk; var row = new TaskRow(task.Title) { Left = 0, Top = ly, Width = rw, Height = 36 };
                     row.Click += delegate { Picked = task; if (bxg != null) bxg.Text = task.Title; f.DialogResult = DialogResult.OK; };
-                    list.Controls.Add(row); ly += 30;
+                    list.Controls.Add(row); ly += 36;
                 }
             }
             list.Height = Math.Min(ly, 210); f.Controls.Add(list); y += list.Height + 10;
@@ -833,8 +833,10 @@ class TaskRow : Control
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics; g.Clear(Parent != null ? Parent.BackColor : Theme.Bg); g.SmoothingMode = SmoothingMode.AntiAlias; float d = Pill.Dpi;
-        if (over) Theme.Fill(g, new RectangleF(0, 1, Width - 1, Height - 2), 6 * d, Theme.Control);
-        using (var f = Theme.UI(10.5f)) TextRenderer.DrawText(g, text, f, new Rectangle((int)(16 * d), 0, Width - (int)(24 * d), Height), Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+        var r = new RectangleF(1, 2, Width - 3, Height - 4); // 平常就是白底外框的圓角列，和輸入框同寬同對齊
+        Theme.Fill(g, r, 8 * d, over ? Theme.Control : Color.White);
+        using (var p = Theme.RoundRect(r, 8 * d)) using (var pen = new Pen(Theme.Line)) g.DrawPath(pen, p);
+        using (var f = Theme.UI(10.5f)) TextRenderer.DrawText(g, text, f, new Rectangle((int)(11 * d), 0, Width - (int)(22 * d), Height), Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
     }
 }
 

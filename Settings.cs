@@ -296,12 +296,22 @@ class SettingsForm : Form
             var rf = new RoundField { Width = 250, Height = 32, Font = Theme.UI(10f) };
             rf.Box.Text = val; rf.Box.UseSystemPasswordChar = secret; return rf;
         };
-        var su = fld(Settings.SourceUrl, false);
-        su.Box.TextChanged += delegate { Settings.SourceUrl = su.Box.Text.Trim(); changed("source"); };
-        Row(c, "URL", su);
-        var st = fld(Settings.SourceToken, true);
-        st.Box.TextChanged += delegate { Settings.SourceToken = st.Box.Text.Trim(); changed("source"); };
-        Row(c, "Token", st);
+        var su = fld(Settings.SourceUrl, false); var st = fld(Settings.SourceToken, true);
+        // 打完才套用：停 800 ms、離開欄位或關視窗時一次更新，不是每個字都連線
+        var deb = new Timer { Interval = 800 };
+        Action commit = delegate
+        {
+            deb.Stop(); string u = su.Box.Text.Trim(), t = st.Box.Text.Trim();
+            if (u == Settings.SourceUrl && t == Settings.SourceToken) return;
+            Settings.SourceUrl = u; Settings.SourceToken = t; changed("source");
+        };
+        deb.Tick += delegate { commit(); };
+        EventHandler typed = delegate { deb.Stop(); deb.Start(); };
+        su.Box.TextChanged += typed; st.Box.TextChanged += typed;
+        su.Box.Leave += delegate { commit(); }; st.Box.Leave += delegate { commit(); };
+        FormClosing += delegate { commit(); };
+        FormClosed += delegate { deb.Dispose(); };
+        Row(c, "URL", su); Row(c, "Token", st);
 
         tabs.Changed += delegate { SelectTab(tabs.Index); };
         SelectTab(0);

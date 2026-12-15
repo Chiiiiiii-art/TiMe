@@ -80,7 +80,11 @@ static class Source
 
     public static void Refresh()
     {
-        try { var d = Parse(Http("GET", Url("today"), null)); if (d != null) Today = d; }
+        try
+        {
+            string url = Url("today"); var d = Parse(Http("GET", url, null));
+            if (d != null && url == Url("today")) Today = d; // 期間網址或金鑰改了，舊回應不採用
+        }
         catch { }
     }
 
@@ -201,6 +205,9 @@ static class Source
             File.Delete(pp);
             Today = d; fail = true; Refresh(); check(Today == d, "refresh failure keeps Today");
             fail = false; Http = delegate(string m, string u, string b) { return "{\"tasks\":[]}"; }; Refresh(); check(Today != d && Today.Tasks.Count == 0, "refresh success replaces");
+            Http = delegate(string m, string u, string b) { Settings.SourceUrl = "https://y.test/api?"; return "{\"tasks\":[{\"id\":\"z\"}]}"; };
+            var before = Today; Refresh(); check(Today == before, "refresh drops stale response");
+            Settings.SourceUrl = "https://x.test/api?";
             Http = delegate(string m, string u, string b) { return "garbage"; }; var keep = Today; Refresh(); check(Today == keep, "refresh garbage keeps Today");
         }
         finally { Http = oldHttp; Settings.SourceUrl = oldUrl; Settings.SourceToken = oldTok; Today = null; }
