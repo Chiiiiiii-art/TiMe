@@ -1,0 +1,318 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+// 提醒引擎：純狀態機。Watch 每 5 秒給一張 Snapshot，Pill 執行回傳的動作
+class Snapshot { public DateTime Now; public string Exe = ""; public string Title = ""; public bool Browser; public int IdleSec; public bool Quiet; }
+class TimerView { public bool Active, Paused; public string TaskId = "", Cat = "", Kind = "work"; }
+enum Act { Bubble, PillText, PillClear, StartFun, EndFun, ResumeWork, PauseWork, TrimIdle, StopAt }
+class NAction { public Act A; public string Id = ""; public string Arg = ""; public long Sec; public DateTime At; }
+class NudgeCfg
+{
+    public Dictionary<string, string> WorkApps = new Dictionary<string, string>(); // exe(小寫) -> 類別
+    public int IdleMin = 5; public bool SwitchAway = true;
+    public List<string> FunSites = new List<string> { "Facebook" };
+    public int FunMin = 5, FunPerDay = 0; // FunPerDay 0 = 關
+    public bool Events = false; public List<SrcEvent> EventList = new List<SrcEvent>();
+    public Func<string, SrcTask> BestTask;
+}
+
+// ResumeWork 的 Id：空字串＝繼續被娛樂暫停的工作；"N1"/"N1b"/"N4b"/"N5"＝依 Arg 開始新工作段
+// （N1 Arg=任務 Id，N1b Arg=類別，N4b Arg=網站名，N5 Arg=行程標題）。EndFun Arg "work"＝本段改歸工作
+class NudgeEngine
+{
+    NudgeCfg c;
+    List<NAction> o;
+    DateTime prev;
+    // 一次一個氣泡
+    string pend; int pendPri; DateTime pendAt; long pendSec; DateTime pendTime;
+    // N1：每個程式前景累積秒數、最後在前景的時間、本次開啟是否已問
+    Dictionary<string, double> appAcc = new Dictionary<string, double>();
+    Dictionary<string, DateTime> appLast = new Dictionary<string, DateTime>();
+    HashSet<string> appAsked = new HashSet<string>();
+    // 閒置
+    bool idling; DateTime idleSince; int idleMax;
+    // 娛樂段
+    bool fun, funPaused, n4Done; string funSite = "", funTitle = "", pausedTask = ""; DateTime funStart, funLast;
+    string workTitle; // 「這是工作」後此標題不再算娛樂，直到瀏覽器離開前景
+    DateTime funDay; int funCount;
+    // 切走
+    DateTime awayStart; bool awayOn, p2Done;
+
+    public NudgeEngine(NudgeCfg c) { this.c = c; }
+
+    static int Pri(string id)
+    {
+        switch (id) { case "N3": return 5; case "N2": return 4; case "N4": case "N4b": return 3; case "N1": case "N1b": return 2; default: return 1; }
+    }
+
+    void Add(Act a, string id, string arg) { o.Add(new NAction { A = a, Id = id, Arg = arg }); }
+
+    // 送氣泡；安靜模式時直接套用「不理它」的結果。回傳 true＝已處理（送出或安靜跳過）
+    bool Bubble(Snapshot s, string id, string arg, long sec, DateTime at)
+    {
+        int p = Pri(id);
+        if (pend != null && p <= pendPri) return false;
+        pend = id; pendPri = p; pendAt = s.Now; pendSec = sec; pendTime = at;
+        if (s.Quiet) { Ignored(); return true; }
+        Add(Act.Bubble, id, arg);
+        return true;
+    }
+
+    void Ignored()
+    {
+        if (pend == "N3") o.Add(new NAction { A = Act.StopAt, Id = "N3", At = pendTime });
+        pend = null;
+    }
+
+    public List<NAction> Tick(Snapshot s, TimerView t)
+    {
+        o = new List<NAction>();
+        double dt = prev == default(DateTime) ? 0 : (s.Now - prev).TotalSeconds;
+        if (pend != null && (s.Now - pendAt).TotalSeconds >= 8) Ignored();
+        if (s.Now.Date != funDay) { funDay = s.Now.Date; funCount = 0; }
+        string exe = (s.Exe ?? "").ToLowerInvariant();
+        bool working = t.Active && !t.Paused && t.Kind == "work";
+        if (!t.Active) p2Done = false;
+
+        // 娛樂：只認瀏覽器標題
+        if (!s.Browser) workTitle = null;
+        string site = null;
+        if (s.Browser && s.Title != workTitle)
+            foreach (var f in c.FunSites) if (s.Title.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0) { site = f; break; }
+        if (site != null)
+        {
+            if (!fun)
+            {
+                fun = true; funSite = site; funStart = s.Now; n4Done = false; funPaused = false;
+                if (working) { funPaused = true; pausedTask = t.TaskId; Add(Act.PauseWork, "", ""); }
+                Add(Act.StartFun, "", site);
+                funCount++;
+                if (c.FunPerDay > 0 && funCount > c.FunPerDay) Add(Act.PillText, "P3", site + "|" + funCount);
+            }
+            funLast = s.Now; funTitle = s.Title;
+            if (!n4Done && (s.Now - funStart).TotalSeconds >= c.FunMin * 60)
+                n4Done = Bubble(s, funPaused ? "N4" : "N4b", funSite + "|" + c.FunMin + "|" + (funPaused ? pausedTask : ""), 0, s.Now);
+        }
+        else if (fun && (s.Now - funLast).TotalSeconds >= 60) EndFun(false);
+
+        // N1：工作程式前景、有在操作、未計時
+        if (c.WorkApps != null && c.WorkApps.ContainsKey(exe))
+        {
+            DateTime last;
+            if (appLast.TryGetValue(exe, out last) && (s.Now - last).TotalMinutes > 30) { appAcc.Remove(exe); appAsked.Remove(exe); }
+            appLast[exe] = s.Now;
+            double acc; appAcc.TryGetValue(exe, out acc);
+            if (s.IdleSec < 5) acc += dt;
+            appAcc[exe] = acc;
+            if (!t.Active && !fun && acc >= 120 && !appAsked.Contains(exe))
+            {
+                string cat = c.WorkApps[exe];
+                SrcTask bt = c.BestTask != null ? c.BestTask(cat) : null;
+                n1Arg = bt != null ? bt.Id : cat;
+                if (bt != null ? Bubble(s, "N1", bt.Title, 0, s.Now) : Bubble(s, "N1b", cat, 0, s.Now)) appAsked.Add(exe);
+            }
+        }
+
+        // 閒置：娛樂中或前景是瀏覽器時不算（可能在看影片）
+        if (working && !fun && !s.Browser)
+        {
+            if (s.IdleSec >= c.IdleMin * 60)
+            {
+                if (!idling) { idling = true; idleSince = s.Now.AddSeconds(-s.IdleSec); idleMax = 0; }
+                idleMax = Math.Max(idleMax, s.IdleSec);
+            }
+            else if (idling)
+            {
+                idling = false;
+                if (idleMax >= 3600) Bubble(s, "N3", idleSince.ToString("HH:mm"), idleMax, idleSince);
+                else Bubble(s, "N2", (idleMax / 60).ToString(), idleMax, idleSince);
+            }
+        }
+        else idling = false;
+
+        // 切走：計時中，前景不在該類別程式、不是瀏覽器或檔案總管，連續 3 分鐘
+        bool off = c.SwitchAway && working && c.WorkApps != null && c.WorkApps.ContainsValue(t.Cat)
+            && !(c.WorkApps.ContainsKey(exe) && c.WorkApps[exe] == t.Cat) && !s.Browser && exe != "explorer.exe";
+        if (!off) awayOn = false;
+        else
+        {
+            if (!awayOn) { awayOn = true; awayStart = s.Now; }
+            if (!p2Done && (s.Now - awayStart).TotalSeconds >= 180) { p2Done = true; Add(Act.PillText, "P2", ""); }
+        }
+
+        // 行程：開始時間落在這一拍內、未計時
+        if (c.Events && c.EventList != null && !t.Active)
+            foreach (var e in c.EventList)
+                if (e.Start > s.Now.AddSeconds(-5) && e.Start <= s.Now) Bubble(s, "N5", e.Title, 0, e.Start);
+
+        prev = s.Now;
+        return o;
+    }
+
+    void EndFun(bool work)
+    {
+        o.Add(new NAction { A = Act.EndFun, Arg = work ? "work" : "" });
+        if (funPaused) Add(Act.ResumeWork, "", pausedTask);
+        fun = false; funPaused = false;
+    }
+
+    public List<NAction> Answer(string id, bool primary)
+    {
+        o = new List<NAction>();
+        if (id != pend) return o;
+        pend = null;
+        if (id == "N1" || id == "N1b") { if (primary) Add(Act.ResumeWork, id, n1Arg); }
+        else if (id == "N2") { if (!primary) o.Add(new NAction { A = Act.TrimIdle, Id = id, Sec = pendSec }); }
+        else if (id == "N3") { if (primary) o.Add(new NAction { A = Act.StopAt, Id = id, At = pendTime }); }
+        else if (id == "N4" || id == "N4b")
+        {
+            if (!fun) return o;
+            bool hadWork = funPaused; string s = funSite;
+            if (!primary) workTitle = funTitle; // 這是工作
+            EndFun(!primary);
+            if (!primary && !hadWork) Add(Act.ResumeWork, "N4b", s);
+        }
+        else if (id == "N5") { if (primary) Add(Act.ResumeWork, id, ""); }
+        return o;
+    }
+
+    string n1Arg = "";
+
+    // 使用者手動 ⏸ ✓ ✕ ▶：忘掉被暫停的工作，之後不自動繼續
+    public void UserChanged() { funPaused = false; pausedTask = ""; }
+
+    // ---- 自我測試 ----
+    class Rig
+    {
+        public NudgeEngine E; public Snapshot S = new Snapshot { Now = new DateTime(2026, 12, 15, 9, 0, 0) }; public TimerView T = new TimerView();
+        public List<NAction> Got = new List<NAction>();
+        public Rig(NudgeCfg c) { E = new NudgeEngine(c); }
+        // 以 5 秒一步跑 sec 秒（含起點那一拍）
+        public List<NAction> Run(int sec)
+        {
+            var got = new List<NAction>();
+            for (int i = 0; i <= sec; i += 5) { if (i > 0) S.Now = S.Now.AddSeconds(5); got.AddRange(E.Tick(S, T)); }
+            Got.AddRange(got); return got;
+        }
+        public List<NAction> Step(int sec) { S.Now = S.Now.AddSeconds(sec); var g = E.Tick(S, T); Got.AddRange(g); return g; }
+    }
+    static int Count(List<NAction> l, Act a, string id) { return l.Count(x => x.A == a && (id == null || x.Id == id)); }
+    static NudgeCfg Cfg()
+    {
+        var c = new NudgeCfg(); c.WorkApps["photoshop.exe"] = "c1";
+        c.BestTask = delegate(string cat) { return cat == "c1" ? new SrcTask { Id = "t1", Title = "修圖", Cat = "c1" } : null; };
+        return c;
+    }
+
+    public static void SelfTest(Action<bool, string> check)
+    {
+        // N1
+        var r = new Rig(Cfg()); r.S.Exe = "Photoshop.exe";
+        var g = r.Run(120);
+        check(Count(g, Act.Bubble, "N1") == 1 && g.First(x => x.A == Act.Bubble).Arg == "修圖", "nudge N1 at 2 min");
+        check(Count(r.Run(600), Act.Bubble, null) == 0, "nudge N1 once");
+        r = new Rig(Cfg()); r.S.Exe = "photoshop.exe";
+        check(Count(r.Run(115), Act.Bubble, null) == 0, "nudge N1 not before 2 min");
+        r = new Rig(Cfg()); r.S.Exe = "photoshop.exe"; r.S.Quiet = true;
+        check(Count(r.Run(300), Act.Bubble, null) == 0, "nudge quiet no bubble");
+        // N1 被拒後，程式離開前景 > 30 分鐘才算新的開啟
+        r = new Rig(Cfg()); r.S.Exe = "photoshop.exe"; r.Run(120); r.E.Answer("N1", false);
+        r.S.Exe = "game.exe"; r.Run(1805); r.S.Exe = "photoshop.exe";
+        check(Count(r.Run(120), Act.Bubble, "N1") == 1, "nudge N1 again after app away 30 min");
+
+        // N2
+        r = new Rig(Cfg()); r.T.Active = true; r.S.Exe = "photoshop.exe";
+        r.Run(10);
+        for (int i = 0; i <= 1380; i += 5) { r.S.IdleSec = i; r.Step(5); }
+        r.S.IdleSec = 0; g = r.Step(5);
+        check(Count(g, Act.Bubble, "N2") == 1 && g[0].Arg == "23", "nudge N2 23 min");
+        g = r.E.Answer("N2", false);
+        check(g.Count == 1 && g[0].A == Act.TrimIdle && g[0].Sec == 1380, "nudge N2 remove trims");
+        r = new Rig(Cfg()); r.T.Active = true; r.S.Exe = "photoshop.exe";
+        r.S.IdleSec = 600; r.Step(5); r.S.IdleSec = 0; r.Step(5);
+        g = r.Run(30);
+        check(Count(r.Got, Act.Bubble, "N2") == 1 && Count(g, Act.TrimIdle, null) == 0 && Count(g, Act.StopAt, null) == 0, "nudge N2 ignored keeps");
+
+        // 睡眠：閒置一次跳 2 小時
+        r = new Rig(Cfg()); r.T.Active = true; r.S.Exe = "photoshop.exe"; r.Run(5);
+        r.S.IdleSec = 7200; r.Step(7200);
+        DateTime since = r.S.Now.AddSeconds(-7200);
+        r.S.IdleSec = 0; g = r.Step(5);
+        check(Count(g, Act.Bubble, "N3") == 1 && g[0].Arg == since.ToString("HH:mm"), "nudge sleep N3");
+        g = r.Step(5);
+        check(Count(g, Act.StopAt, null) == 0, "nudge N3 waits 8 s");
+        g = r.Step(5);
+        check(Count(g, Act.StopAt, null) == 1 && g.First(x => x.A == Act.StopAt).At == since, "nudge N3 ignored stops at idle start");
+        check(Count(r.Run(60), Act.Bubble, null) == 0, "nudge idle resets after stop");
+        // 安靜時 N3 也照「不理它」處理
+        r = new Rig(Cfg()); r.T.Active = true; r.S.Quiet = true; r.S.IdleSec = 4000; r.Step(5); r.S.IdleSec = 0; g = r.Step(5);
+        check(Count(g, Act.Bubble, null) == 0 && Count(g, Act.StopAt, null) == 1, "nudge quiet N3 stops");
+        // 前景是瀏覽器時閒置不算
+        r = new Rig(Cfg()); r.T.Active = true; r.S.Browser = true; r.S.Title = "lecture"; r.S.IdleSec = 1200; r.Step(5); r.S.IdleSec = 0;
+        check(Count(r.Run(10), Act.Bubble, null) == 0, "nudge browser idle ignored");
+
+        // 娛樂：計時中
+        r = new Rig(Cfg()); r.T.Active = true; r.T.TaskId = "t1"; r.S.Exe = "chrome.exe"; r.S.Browser = true; r.S.Title = "公告 | Facebook";
+        g = r.Step(5);
+        check(g.Count == 2 && g[0].A == Act.PauseWork && g[1].A == Act.StartFun && g[1].Arg == "Facebook", "nudge fun pauses work");
+        r.T.Kind = "fun";
+        g = r.Run(300);
+        check(Count(g, Act.Bubble, "N4") == 1 && g.First(x => x.A == Act.Bubble).Arg == "Facebook|5|t1", "nudge N4 once");
+        r.S.Title = "Inbox"; r.S.Exe = "chrome.exe";
+        g = r.Run(55);
+        check(g.Count == 0, "nudge fun leave 59 s");
+        g = r.Step(5);
+        check(g.Count == 2 && g[0].A == Act.EndFun && g[1].A == Act.ResumeWork, "nudge fun leave 60 s resumes");
+
+        // 娛樂：沒在計時
+        r = new Rig(Cfg()); r.S.Browser = true; r.S.Title = "Facebook"; g = r.Run(60);
+        r.S.Title = "x"; r.Run(60);
+        check(Count(r.Got, Act.StartFun, null) == 1 && Count(r.Got, Act.EndFun, null) == 1 && Count(r.Got, Act.Bubble, null) == 0 && Count(r.Got, Act.ResumeWork, null) == 0, "nudge fun idle");
+
+        // 手動改動後不自動繼續
+        r = new Rig(Cfg()); r.T.Active = true; r.S.Browser = true; r.S.Title = "Facebook"; r.Step(5);
+        r.E.UserChanged(); r.S.Title = "x"; r.Run(60);
+        check(Count(r.Got, Act.EndFun, null) == 1 && Count(r.Got, Act.ResumeWork, null) == 0, "nudge user change drops resume");
+
+        // 非瀏覽器標題含關鍵字
+        r = new Rig(Cfg()); r.S.Exe = "explorer.exe"; r.S.Title = "Facebook";
+        check(r.Run(600).Count == 0, "nudge non-browser not fun");
+
+        // 「這是工作」：改歸工作，標題暫不再算娛樂
+        r = new Rig(Cfg()); r.S.Browser = true; r.S.Title = "Facebook group"; r.Run(300);
+        g = r.E.Answer("N4b", false);
+        check(g.Count == 2 && g[0].A == Act.EndFun && g[0].Arg == "work" && g[1].A == Act.ResumeWork && g[1].Arg == "Facebook", "nudge its work");
+        check(r.Run(60).Count == 0, "nudge its work suppresses title");
+
+        // 切走
+        var sc = Cfg(); r = new Rig(sc); r.T.Active = true; r.T.Cat = "c1"; r.S.Exe = "game.exe";
+        g = r.Run(600);
+        check(Count(g, Act.PillText, "P2") == 1, "nudge P2 once");
+        r = new Rig(sc); r.T.Active = true; r.T.Cat = "c1"; r.S.Exe = "chrome.exe"; r.S.Browser = true; r.S.Title = "docs";
+        check(r.Run(600).Count == 0, "nudge P2 not for browser");
+
+        // 行程
+        var ec = Cfg(); ec.Events = true; r = new Rig(ec); ec.EventList.Add(new SrcEvent { Start = r.S.Now, Title = "會議" });
+        g = r.Step(0);
+        check(Count(g, Act.Bubble, "N5") == 1 && g[0].Arg == "會議", "nudge N5");
+        r = new Rig(ec); r.S.Now = ec.EventList[0].Start; r.T.Active = true;
+        check(r.Step(0).Count == 0, "nudge N5 not when timing");
+
+        // 每天次數
+        var dc = Cfg(); dc.FunPerDay = 3; r = new Rig(dc); r.S.Browser = true;
+        for (int i = 0; i < 4; i++) { r.S.Title = "Facebook"; g = r.Step(5); r.S.Title = "x"; r.Run(60); }
+        check(Count(g, Act.PillText, "P3") == 1 && g.First(x => x.A == Act.PillText).Arg == "Facebook|4" && Count(r.Got, Act.PillText, "P3") == 1, "nudge P3 4th today");
+        r.S.Now = r.S.Now.Date.AddDays(1).AddHours(9); r.S.Title = "Facebook";
+        check(Count(r.Step(0), Act.PillText, null) == 0, "nudge P3 resets next day");
+
+        // 一次一個氣泡；N3 可取代較低的
+        r = new Rig(Cfg()); r.S.Exe = "photoshop.exe"; r.Run(120);
+        r.T.Active = true; r.S.IdleSec = 4000; r.Step(1); r.S.IdleSec = 0; g = r.Step(1);
+        check(Count(g, Act.Bubble, "N3") == 1 && r.E.Answer("N1", true).Count == 0, "nudge higher bubble replaces");
+        var oc = Cfg(); oc.Events = true; r = new Rig(oc); r.S.Exe = "photoshop.exe"; r.Run(115);
+        oc.EventList.Add(new SrcEvent { Start = r.S.Now.AddSeconds(5), Title = "e" });
+        g = r.Step(5);
+        check(Count(g, Act.Bubble, null) == 1 && Count(g, Act.Bubble, "N1") == 1, "nudge one bubble at a time");
+    }
+}

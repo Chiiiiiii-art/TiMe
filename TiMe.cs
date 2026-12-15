@@ -1698,6 +1698,7 @@ class App : ApplicationContext
         int rr = lp.Right; lp.Preview(0, 0, Color.White, -1); check(lp.Right == rr, "mirror keeps right edge when collapsing");
         Settings.Reset();
         Source.SelfTest(check);
+        NudgeEngine.SelfTest(check);
         var gd = new SrcDay(); gd.Cats.Add("A"); gd.Cats.Add("B");
         gd.Tasks.Add(new SrcTask { Id = "1", Cat = "A", Plan = "2026-12-15" }); gd.Tasks.Add(new SrcTask { Id = "2", Cat = "A" });
         gd.Tasks.Add(new SrcTask { Id = "3", Cat = "B", Plan = "2026-12-16" }); gd.Tasks.Add(new SrcTask { Id = "4", Cat = "B", Plan = "2026-12-15" });
