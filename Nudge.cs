@@ -76,7 +76,7 @@ class NudgeEngine
         if (!t.Active) p2Done = false;
         // 兩拍間隔超過閒置門檻＝睡眠/休眠：當成從上一拍起離開
         bool gap = prev != default(DateTime) && dt > c.IdleMin * 60;
-        if (gap && fun) EndFun(false, prev);
+        if (gap && fun) { funPaused = false; EndFun(false, prev); } // 睡醒不自動繼續工作，留給使用者
         else if (gap && t.Active && t.Kind == "work")
         {
             if (!idling) { idling = true; idleSince = prev; idleMax = 0; }
@@ -323,6 +323,10 @@ class NudgeEngine
         r = new Rig(Cfg()); r.S.Browser = true; r.S.Title = "Facebook"; r.Run(10); since = r.S.Now; r.S.Title = "x";
         g = r.Step(3 * 3600);
         check(Count(g, Act.EndFun, null) == 1 && g[0].At == since && Count(g, Act.Bubble, null) == 0, "nudge sleep during fun ends at last tick");
+        // 娛樂暫停了工作後睡眠：結束娛樂但不自動繼續
+        r = new Rig(Cfg()); r.T.Active = true; r.S.Browser = true; r.S.Title = "Facebook"; r.Step(5); r.T.Kind = "fun"; since = r.S.Now;
+        g = r.Step(3 * 3600);
+        check(Count(g, Act.EndFun, null) == 1 && g.First(x => x.A == Act.EndFun).At == since && Count(g, Act.ResumeWork, null) == 0, "nudge sleep during fun no resume");
         // 娛樂中只靠閒置秒數不觸發 N2/N3
         r = new Rig(Cfg()); r.T.Active = true; r.S.Browser = true; r.S.Title = "Facebook"; r.Step(5); r.T.Kind = "fun";
         r.S.Browser = false; r.S.Exe = "x.exe"; r.S.IdleSec = 1200; r.Step(5); r.S.IdleSec = 0;
