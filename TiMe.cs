@@ -1818,8 +1818,11 @@ class App : ApplicationContext
         SettingsForm.ListApps = delegate { return new List<OpenApp> { new OpenApp { Exe = "notepad.exe", Path = Path.Combine(sys, "notepad.exe") }, new OpenApp { Exe = "mspaint.exe", Path = Path.Combine(sys, "mspaint.exe") }, new OpenApp { Exe = "calc.exe", Path = Path.Combine(sys, "calc.exe") } }; };
         Settings.WorkApps["notepad.exe"] = Lang.T("論文", "Thesis"); Settings.WorkApps["mspaint.exe"] = Lang.T("設計", "Design"); Settings.FunSites = new List<string> { "Facebook", "YouTube" }; Settings.FunPerDay = 3;
         var sf = new SettingsForm(delegate(string k) { }, delegate { return true; }, delegate(bool on) { });
-        Settings.Reset(); Lang.Zh = zhNow;
         for (int i = 0; i < 5; i++) { sf.SelectTab(i); snap(sf, "r_settings_" + i + ".png"); }
+        sf.SelectTab(3); sf.ShowAllReminders(); snap(sf, "r_settings_3_low.png");
+        Settings.WorkOn = false; Settings.FunOn = false; sf.RebuildReminders(); snap(sf, "r_settings_3_off.png");
+        Settings.WorkOn = true; Settings.FunOn = true; sf.RebuildReminders(); sf.ShowAllReminders(); snap(sf, "r_settings_3_on_again.png");
+        Settings.Reset(); Lang.Zh = zhNow;
         } catch (Exception ex) { File.WriteAllText(Path.Combine(dir, "err.txt"), ex.ToString()); }
     }
     static int SelfTest()
@@ -1884,6 +1887,16 @@ class App : ApplicationContext
         Settings.Load(); check(Settings.IdleMin == 120 && Settings.FunMin == 1 && Settings.FunPerDay == 50, "settings clamp reminders high");
         File.WriteAllText(Path.Combine(Store.Dir, "settings.ini"), "idlemin=0" + (char)10 + "funmin=500" + (char)10 + "funperday=-3");
         Settings.Load(); check(Settings.IdleMin == 1 && Settings.FunMin == 120 && Settings.FunPerDay == 0 && Settings.WorkOn && Settings.FunOn && Settings.FunSites.Count == 1, "settings clamp reminders low and defaults");
+        {
+            var oldList = SettingsForm.ListApps; SettingsForm.ListApps = delegate { return new List<OpenApp> { new OpenApp { Exe = "a.exe" }, new OpenApp { Exe = "b.exe" } }; };
+            Settings.Reset(); var rf = new SettingsForm(delegate(string k) { }, delegate { return false; }, delegate(bool on) { });
+            rf.SelectTab(3); int rows0 = rf.ReminderRows; // 工作程式開關 + 2 個程式 + 離開座位 + 切走 + 娛樂 + 3 子列 + 行程
+            Func<bool> tidy = delegate { return rf.ReminderHeight == (int)Math.Round(rf.ReminderRows * 50 * Pill.Dpi) || Math.Abs(rf.ReminderHeight - rf.ReminderRows * 50 * Pill.Dpi) < rf.ReminderRows + 1; };
+            Settings.WorkOn = false; Settings.FunOn = false; rf.RebuildReminders(); int rows1 = rf.ReminderRows; bool tidy1 = tidy();
+            Settings.WorkOn = true; Settings.FunOn = true; rf.RebuildReminders();
+            check(rows0 == 10 && rows1 == 5 && rf.ReminderRows == 10 && tidy1 && tidy(), "reminders page rebuild rows and height");
+            rf.Dispose(); SettingsForm.ListApps = oldList; Settings.Reset();
+        }
         Settings.Reset();
         // 版面：向右展開，按鈕由左而右、都在時間右邊；向左展開則完全鏡射、都在時間左邊，且都在膠囊內
         var lp = new Pill(); lp.SetZoom(1f); lp.Seconds = 3725;

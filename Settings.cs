@@ -333,8 +333,7 @@ class SettingsForm : Form
         c.Parent.Controls.Add(ver);
 
         // ---- 提醒 ----
-        if (Settings.WorkOn) apps = ListApps();
-        BuildReminders();
+        rc = NewPage(); // 內容等第一次切到這頁才建（列舉視窗不在開設定時做）
 
         // ---- 任務來源 ----
         c = NewPage();
@@ -369,7 +368,7 @@ class SettingsForm : Form
 
     // ---- 提醒頁：開關展開時整張卡片重排（列高一致，分隔線才對得齊）----
     public static Func<List<OpenApp>> ListApps = Watch.OpenApps;
-    Card rc; List<OpenApp> apps = new List<OpenApp>(); List<Image> icons = new List<Image>(); bool fitted;
+    Card rc; List<OpenApp> apps = new List<OpenApp>(); List<Image> icons = new List<Image>(); bool fitted, remBuilt;
 
     static Control Mins(int val, string unit, string placeholder, int lo, int hi, Action<int> set)
     {
@@ -392,9 +391,8 @@ class SettingsForm : Form
 
     void BuildReminders()
     {
-        if (rc == null) rc = NewPage();
         var c = rc;
-        c.Left = 18; c.Top = 0; c.Width = W - 56; // 留出捲軸 c.Rows = 0; c.Height = 0;
+        c.Left = 18; c.Top = 0; c.Width = W - 56; c.Rows = 0; c.Height = 0; // 寬度留出捲軸
         foreach (Control k in new List<Control>(c.Controls.Cast<Control>())) { c.Controls.Remove(k); k.Dispose(); }
         foreach (var im in icons) im.Dispose(); icons.Clear();
 
@@ -412,24 +410,29 @@ class SettingsForm : Form
                 string exe = a.Exe;
                 var cb = new RoundField { Width = 150, Height = 32, Font = Theme.UI(10f), Placeholder = Lang.T("關", "Off") };
                 string cur; cb.Box.Text = Settings.WorkApps.TryGetValue(exe, out cur) ? cur : "";
-                cb.Box.TextChanged += delegate
+                Action put = delegate // 離開欄位、按 Enter 或選單選取才存
                 {
-                    string v = cb.Box.Text.Trim();
-                    if (v == "") Settings.WorkApps.Remove(exe); else Settings.WorkApps[exe] = v;
+                    string v = cb.Box.Text.Trim(); string old;
+                    if (v == "") { if (!Settings.WorkApps.Remove(exe)) return; }
+                    else { if (Settings.WorkApps.TryGetValue(exe, out old) && old == v) return; Settings.WorkApps[exe] = v; }
                     Mark();
                 };
+                cb.Box.Leave += delegate { put(); };
+                cb.Box.KeyDown += delegate(object o, KeyEventArgs ke) { if (ke.KeyCode == Keys.Enter) { put(); ke.SuppressKeyPress = true; } };
                 var arrow = new Label { Text = "▾", Font = Theme.UI(10f), ForeColor = Theme.Secondary, BackColor = Color.White, AutoSize = false, TextAlign = ContentAlignment.MiddleCenter, Left = 126, Top = 4, Width = 22, Height = 24, Cursor = Cursors.Hand };
                 arrow.Click += delegate // 選單：關＋類別；也可以直接在欄位打新類別
                 {
                     var m = new ContextMenuStrip { ShowImageMargin = false }; MenuLook.Style(m);
-                    m.Items.Add(Lang.T("關", "Off")).Click += delegate { cb.Box.Text = ""; };
-                    foreach (var ct in cats) { string name = ct; m.Items.Add(name).Click += delegate { cb.Box.Text = name; }; }
+                    m.Items.Add(Lang.T("關", "Off")).Click += delegate { cb.Box.Text = ""; put(); };
+                    foreach (var ct in cats) { string name = ct; m.Items.Add(name).Click += delegate { cb.Box.Text = name; put(); }; }
                     m.Show(arrow, new Point(arrow.Width - m.Width, arrow.Height + 4));
                 };
                 cb.Controls.Add(arrow); arrow.BringToFront();
                 Row(c, exe.EndsWith(".exe") ? exe.Substring(0, exe.Length - 4) : exe, cb);
                 var lbl = (Label)c.Controls[c.Controls.Count - 2]; lbl.Left += 28; lbl.Width -= 28;
                 var pb = new PictureBox { Left = 16, Top = lbl.Top - 1, Width = 24, Height = 24, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Transparent };
+                var gb = new Bitmap(20, 20); icons.Add(gb); pb.Image = gb; // 沒有圖示時畫一個通用的灰色方塊
+                using (var g = Graphics.FromImage(gb)) { g.SmoothingMode = SmoothingMode.AntiAlias; Theme.Fill(g, new RectangleF(2, 2, 16, 16), 4, Color.FromArgb(200, 200, 206)); }
                 try { if (a.Path != "") { using (var ic = Icon.ExtractAssociatedIcon(a.Path)) { var bm = ic.ToBitmap(); icons.Add(bm); pb.Image = bm; } } } catch { }
                 c.Controls.Add(pb);
             }
@@ -465,7 +468,11 @@ class SettingsForm : Form
         c.Invalidate();
     }
 
-    public void SelectTab(int i) { tabs.Index = i; for (int k = 0; k < pages.Count; k++) pages[k].Visible = k == i; }
+    public int ReminderRows { get { return rc.Rows; } }
+    public int ReminderHeight { get { return rc.Height; } }
+    public void RebuildReminders() { BuildReminders(); }
+    public void ShowAllReminders() { pages[3].Height = rc.Height + 10; ClientSize = new Size(ClientSize.Width, pages[3].Top + pages[3].Height + 10); } // 只給 --render：拉高視窗看全部列
+    public void SelectTab(int i) { if (i == 3 && !remBuilt) { remBuilt = true; if (Settings.WorkOn) apps = ListApps(); BuildReminders(); } tabs.Index = i; for (int k = 0; k < pages.Count; k++) pages[k].Visible = k == i; }
 
     Card NewPage()
     {
