@@ -157,6 +157,13 @@ class Pill : Form
     public class Btn { public string Glyph, Tip; public Action Do; public Rectangle R; public int Kind; public float H; } // H：hover 淡入程度
     public List<Btn> Buttons = new List<Btn>();
     public Color Dot = Color.Gray;
+    static readonly Color[] CatPalette = { Color.FromArgb(0, 122, 255), Color.FromArgb(175, 82, 222), Color.FromArgb(255, 149, 0), Color.FromArgb(48, 176, 199), Color.FromArgb(255, 45, 85), Color.FromArgb(162, 132, 94), Color.FromArgb(88, 86, 214), Color.FromArgb(52, 199, 89) };
+    // 類別顏色：依在來源類別清單裡的順序取固定色盤；不認得的類別用灰色
+    public static Color CatColor(string cat)
+    {
+        var d = Source.Today; int i = d == null ? -1 : d.Cats.IndexOf(cat ?? "");
+        return i < 0 ? Color.FromArgb(150, 150, 150) : CatPalette[i % CatPalette.Length];
+    }
     bool hover;
     // 展開程度 0~1，用彈簧動畫：寬度、秒數、按鈕跟著同一個值一起動，展開微微回彈、收合不回彈
     float reveal, vel; double lastT; System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
@@ -720,10 +727,30 @@ class Sheet : Form
 static class Ask
 {
     public static List<string> Recent; // 新計時對話框底下的「最近使用」
+    public static SrcDay Tasks;        // 有任務來源時，取代「最近使用」的今天任務
+    public static SrcTask Picked;      // 使用者點了哪個任務（沒點 = 自己打字）
+
+    // 「今天」標題，其下依類別（來源順序；不在清單裡的類別排後面）：今天排程的在前，沒排程的在後；排到別天的不列
+    public static List<KeyValuePair<string, List<SrcTask>>> Groups(SrcDay d, string today)
+    {
+        var res = new List<KeyValuePair<string, List<SrcTask>>>();
+        if (d == null) return res;
+        var cats = new List<string>(d.Cats);
+        foreach (var t in d.Tasks) if (!cats.Contains(t.Cat)) cats.Add(t.Cat);
+        foreach (var c in cats)
+        {
+            var items = new List<SrcTask>();
+            foreach (var t in d.Tasks) if (t.Cat == c && t.Plan == today) items.Add(t);
+            foreach (var t in d.Tasks) if (t.Cat == c && t.Plan == "") items.Add(t);
+            if (items.Count > 0) res.Add(new KeyValuePair<string, List<SrcTask>>(c, items));
+        }
+        if (res.Count > 0) res.Insert(0, new KeyValuePair<string, List<SrcTask>>(Lang.T("今天", "Today"), new List<SrcTask>()));
+        return res;
+    }
     // 回傳使用者輸入（有 input 時）或 "" 表示確認；取消回傳 null。message 在有 input 時當作輸入框提示文字
     public static string Show(string title, string message, string action, int kind, string input)
     {
-        TextBox box;
+        TextBox box; Picked = null;
         using (var f = Build(title, message, action, kind, input, out box))
         {
             if (f.ShowDialog() != DialogResult.OK) return null;
@@ -737,12 +764,32 @@ static class Ask
         f.Add(title, 13f, FontStyle.Bold, Theme.Text, P, 22, W - 2 * P, 28);
         int y = 56;
         box = null;
+        var groups = input == "" ? Groups(Tasks, DateTime.Today.ToString("yyyy-MM-dd")) : new List<KeyValuePair<string, List<SrcTask>>>();
+        TextBox bxg = null;
+        if (groups.Count > 0)
+        {
+            // 任務清單放在輸入框上方，太長就捲動
+            var list = new Panel { Left = P, Top = y, Width = W - 2 * P, BackColor = f.BackColor, AutoScroll = true };
+            int ly = 0, rw = W - 2 * P - 30; // 預留捲軸寬度
+            foreach (var g in groups)
+            {
+                if (g.Value.Count == 0) { list.Controls.Add(new Label { Text = g.Key, Font = Theme.UI(10f, FontStyle.Bold), ForeColor = Theme.Text, BackColor = Color.Transparent, UseMnemonic = false, Left = 0, Top = ly, Width = rw, Height = 22 }); ly += 24; continue; }
+                if (g.Key != "") { list.Controls.Add(new CatLabel(g.Key, Pill.CatColor(g.Key)) { Left = 0, Top = ly, Width = rw, Height = 20 }); ly += 22; }
+                foreach (var tk in g.Value)
+                {
+                    var task = tk; var row = new TaskRow(task.Title) { Left = 0, Top = ly, Width = rw, Height = 30 };
+                    row.Click += delegate { Picked = task; if (bxg != null) bxg.Text = task.Title; f.DialogResult = DialogResult.OK; };
+                    list.Controls.Add(row); ly += 30;
+                }
+            }
+            list.Height = Math.Min(ly, 210); f.Controls.Add(list); y += list.Height + 10;
+        }
         if (input == null && message != "") { f.Add(message, 10f, FontStyle.Regular, Theme.Secondary, P, y, W - 2 * P, 42); y += 50; }
         if (input != null)
         {
             var fld = new RoundField { Left = P, Top = y, Width = W - 2 * P, Height = 36, Font = Theme.UI(11f), Placeholder = message };
-            fld.Box.Text = input; box = fld.Box; f.Controls.Add(fld); y += 48;
-            if (input == "" && Recent != null && Recent.Count > 0)
+            fld.Box.Text = input; box = fld.Box; bxg = box; f.Controls.Add(fld); y += 48;
+            if (input == "" && groups.Count == 0 && Recent != null && Recent.Count > 0)
             {
                 f.Add(Lang.T("最近使用", "Recent"), 9f, FontStyle.Regular, Theme.Secondary, P, y, 200, 18); y += 22;
                 int x = P; var bx0 = box;
@@ -762,6 +809,32 @@ static class Ask
         var bx = box; f.Shown += delegate { f.Activate(); if (bx != null) bx.Focus(); else no.Focus(); }; // 破壞性動作預設焦點在「取消」
         Theme.Fit(f);
         return f;
+    }
+}
+
+// 新計時對話框裡的類別小標與任務列
+class CatLabel : Control
+{
+    string text; Color dot;
+    public CatLabel(string text, Color dot) { this.text = text; this.dot = dot; SetStyle(ControlStyles.SupportsTransparentBackColor, true); BackColor = Color.Transparent; }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; float d = Pill.Dpi;
+        using (var br = new SolidBrush(dot)) g.FillEllipse(br, 2 * d, Height / 2f - 4 * d, 8 * d, 8 * d);
+        using (var f = Theme.UI(9f)) TextRenderer.DrawText(g, text, f, new Rectangle((int)(16 * d), 0, Width - (int)(16 * d), Height), Theme.Secondary, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+    }
+}
+class TaskRow : Control
+{
+    bool over; string text;
+    public TaskRow(string text) { this.text = text; Cursor = Cursors.Hand; DoubleBuffered = true; }
+    protected override void OnMouseEnter(EventArgs e) { over = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { over = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.Clear(Parent != null ? Parent.BackColor : Theme.Bg); g.SmoothingMode = SmoothingMode.AntiAlias; float d = Pill.Dpi;
+        if (over) Theme.Fill(g, new RectangleF(0, 1, Width - 1, Height - 2), 6 * d, Theme.Control);
+        using (var f = Theme.UI(10.5f)) TextRenderer.DrawText(g, text, f, new Rectangle((int)(16 * d), 0, Width - (int)(24 * d), Height), Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
     }
 }
 
@@ -1023,7 +1096,7 @@ class RecordsForm : Form
     public void RenameMany(List<Rec> rs)
     {
         rs.Remove(Live); if (rs.Count == 0) return;
-        Ask.Recent = null;
+        Ask.Recent = null; Ask.Tasks = null;
         string n = Ask.Show(rs.Count == 1 ? Lang.T("重新命名", "Rename") : Lang.T("重新命名 ", "Rename ") + rs.Count + Lang.T(" 個項目", " items"), Lang.T("未命名", "Untitled"), Lang.T("重新命名", "Rename"), 1, rs[0].Name);
         if (n == null) return;
         foreach (var r in rs) r.Name = n.Replace("\t", " ");
@@ -1234,6 +1307,7 @@ class App : ApplicationContext
     ToolStripMenuItem miAuto, miToday;
     ContextMenuStrip menu;
     int ticks;
+    System.Windows.Forms.Timer srcTick = new System.Windows.Forms.Timer();
     public const string ShowEventName = "TiMe_show_panel";
 
     // Segoe Fluent Icons 字碼
@@ -1259,6 +1333,8 @@ class App : ApplicationContext
         tick.Interval = 1000; tick.Tick += delegate { Update(); }; tick.Start();
         hoverTick.Interval = 120; hoverTick.Tick += delegate { CheckHover(); }; hoverTick.Start();
         SystemEvents.DisplaySettingsChanged += delegate { pill.KeepOnScreen(); };
+        srcTick.Interval = 600000; srcTick.Tick += delegate { RefreshSource(); }; srcTick.Start(); // 每 10 分鐘更新今天的任務
+        RefreshSource();
         Update();
 
         // 再點一次 exe：讓膠囊閃一下、展開，告訴使用者「我在這」
@@ -1322,7 +1398,7 @@ class App : ApplicationContext
         long s = t.Elapsed(now);
         // hover 時顯示秒數，讓人確認「它真的在跑」
         pill.Seconds = s; // 展開時膠囊自己顯示秒數
-        pill.Dot = !t.Active ? Color.FromArgb(150, 150, 150) : t.Paused ? Color.FromArgb(255, 185, 0) : Color.FromArgb(108, 203, 95);
+        pill.Dot = !t.Active ? Color.FromArgb(150, 150, 150) : t.Paused ? Color.FromArgb(255, 185, 0) : t.Kind == "fun" ? Theme.Secondary : t.TaskId != "" ? Pill.CatColor(t.Cat) : Color.FromArgb(108, 203, 95);
         pill.Buttons.Clear();
         if (!t.Active) AddBtn(GPlay, Lang.T("開始", "Start"), StartNew, 1);
         else
@@ -1367,7 +1443,27 @@ class App : ApplicationContext
         if (t.Active) return;
         string name = Prompt();
         if (name == null) return; // 按取消
+        if (Ask.Picked != null) { StartTask(Ask.Picked); return; }
         t.Start(DateTime.Now, name); Store.SaveState(t); Update(); RefreshRecords();
+    }
+    // 綁定任務的計時：之後每段停下來的記錄都帶任務 id，寫回來源
+    public SrcTask Bound { get { return t.Active && t.TaskId != "" ? new SrcTask { Id = t.TaskId, Title = t.Name, Cat = t.Cat, Step = t.Step } : null; } }
+    public void StartTask(SrcTask k)
+    {
+        if (t.Active) return;
+        t.Start(DateTime.Now, k.Title, k.Cat, k.Id, k.Step, "work"); Store.SaveState(t); Update(); RefreshRecords();
+    }
+    public void StartFun(string site)
+    {
+        if (t.Active) return;
+        t.Start(DateTime.Now, site, "", "", -1, "fun"); Store.SaveState(t); Update(); RefreshRecords();
+    }
+    // 任務來源都在背景執行緒，不擋介面
+    void RefreshSource() { if (Source.Enabled) System.Threading.ThreadPool.QueueUserWorkItem(delegate { Source.Refresh(); Source.Flush(); }); }
+    void ReportRec(Rec r)
+    {
+        Source.Report(r);
+        if (Source.Enabled) System.Threading.ThreadPool.QueueUserWorkItem(delegate { Source.Flush(); });
     }
     void TogglePause()
     {
@@ -1387,7 +1483,7 @@ class App : ApplicationContext
     void StopAndSave()
     {
         if (!t.Active) return;
-        recs.Add(t.Stop(DateTime.Now)); Store.Save(recs); Store.SaveState(t); Update();
+        recs.Add(t.Stop(DateTime.Now)); Store.Save(recs); Store.SaveState(t); ReportRec(recs[recs.Count - 1]); Update();
         Notify(2500, Lang.T("已記錄 ", "Logged ") + Timer2.Hm(recs[recs.Count - 1].Seconds), Lang.T("在「更多」>「記錄」中查看。", "See More > Records."), ToolTipIcon.None);
         RefreshRecords();
     }
@@ -1443,13 +1539,14 @@ class App : ApplicationContext
         }
         else if (key == "zoom") pill.SetZoom(Settings.Zoom);
         else if (key == "top") pill.ReassertTopmost();
+        else if (key == "source") RefreshSource();
         else if (key != "misc") pill.Restyle();
         SaveSettings();
-        if (key != "lang" && key != "top" && key != "misc") Peek();
+        if (key != "lang" && key != "top" && key != "misc" && key != "source") Peek();
         CheckHover(); Update();
     }
 
-    string Prompt() { Ask.Recent = RecentNames(4); return Ask.Show(Lang.T("新計時", "New Timer"), Lang.T("名稱（選填）", "Name (optional)"), Lang.T("開始", "Start"), 1, ""); }
+    string Prompt() { Ask.Recent = RecentNames(4); Ask.Tasks = Source.Enabled ? Source.Today : null; RefreshSource(); return Ask.Show(Lang.T("新計時", "New Timer"), Lang.T("名稱（選填）", "Name (optional)"), Lang.T("開始", "Start"), 1, ""); }
     List<string> RecentNames(int n)
     {
         var seen = new HashSet<string>(); var res = new List<string>();
@@ -1488,6 +1585,16 @@ class App : ApplicationContext
         var t0 = DateTime.Today.AddHours(9);
         var demo = new List<Rec> { new Rec { Start = t0, End = t0.AddMinutes(95), Seconds = 5400, Name = Lang.T("線稿", "Line art") }, new Rec { Start = t0.AddHours(3), End = t0.AddHours(4), Seconds = 3300, Name = "" } };
         demo.Add(new Rec { Start = t0.AddDays(-1), End = t0.AddDays(-1).AddHours(2), Seconds = 7200, Name = Lang.T("上色", "Coloring") });
+        var fs = new SrcDay(); fs.Cats.Add(Lang.T("論文", "Thesis")); fs.Cats.Add(Lang.T("設計", "Design"));
+        string td = DateTime.Today.ToString("yyyy-MM-dd");
+        fs.Tasks.Add(new SrcTask { Id = "1", Title = Lang.T("讀第三章文獻", "Read chapter 3 sources"), Cat = Lang.T("論文", "Thesis"), Plan = td });
+        fs.Tasks.Add(new SrcTask { Id = "2", Title = Lang.T("修改研究方法", "Revise methods"), Cat = Lang.T("論文", "Thesis") });
+        fs.Tasks.Add(new SrcTask { Id = "3", Title = Lang.T("首頁線稿", "Homepage line art"), Cat = Lang.T("設計", "Design"), Plan = td });
+        Source.Today = fs; Ask.Tasks = fs;
+        snap(Ask.Build(Lang.T("新計時", "New Timer"), Lang.T("名稱（選填）", "Name (optional)"), Lang.T("開始", "Start"), 1, "", out b), "r_new_src.png");
+        for (int i = 0; i < 6; i++) fs.Tasks.Add(new SrcTask { Id = "x" + i, Title = Lang.T("另一個任務 ", "Another task ") + i, Cat = Lang.T("設計", "Design") });
+        snap(Ask.Build(Lang.T("新計時", "New Timer"), Lang.T("名稱（選填）", "Name (optional)"), Lang.T("開始", "Start"), 1, "", out b), "r_new_src_long.png");
+        Source.Today = null; Ask.Tasks = null;
         Ask.Recent = new List<string> { Lang.T("線稿", "Line art"), Lang.T("上色", "Coloring"), Lang.T("客戶 A 修改", "Client A revisions") };
         var nf = Ask.Build(Lang.T("新計時", "New Timer"), Lang.T("名稱（選填）", "Name (optional)"), Lang.T("開始", "Start"), 1, "", out b); snap(nf, "r_new.png");
         nf.StartPosition = FormStartPosition.Manual; nf.Location = new Point(-4000, -4000); nf.Show(); Application.DoEvents();
@@ -1520,7 +1627,7 @@ class App : ApplicationContext
         Settings.Mirror = false; p.Restyle(); p.Preview(1, 0, Color.FromArgb(235, 235, 240), 0).Save(Path.Combine(dir, "p_font.png"));
         bool zhNow = Lang.Zh; Settings.Reset(); Lang.Zh = zhNow; // Reset 會把語言設回系統語言，--lang 要保留
         var sf = new SettingsForm(delegate(string k) { }, delegate { return true; }, delegate(bool on) { });
-        for (int i = 0; i < 3; i++) { sf.SelectTab(i); snap(sf, "r_settings_" + i + ".png"); }
+        for (int i = 0; i < 4; i++) { sf.SelectTab(i); snap(sf, "r_settings_" + i + ".png"); }
         } catch (Exception ex) { File.WriteAllText(Path.Combine(dir, "err.txt"), ex.ToString()); }
     }
     static int SelfTest()
@@ -1587,6 +1694,14 @@ class App : ApplicationContext
         int rr = lp.Right; lp.Preview(0, 0, Color.White, -1); check(lp.Right == rr, "mirror keeps right edge when collapsing");
         Settings.Reset();
         Source.SelfTest(check);
+        var gd = new SrcDay(); gd.Cats.Add("A"); gd.Cats.Add("B");
+        gd.Tasks.Add(new SrcTask { Id = "1", Cat = "A", Plan = "2026-12-15" }); gd.Tasks.Add(new SrcTask { Id = "2", Cat = "A" });
+        gd.Tasks.Add(new SrcTask { Id = "3", Cat = "B", Plan = "2026-12-16" }); gd.Tasks.Add(new SrcTask { Id = "4", Cat = "B", Plan = "2026-12-15" });
+        gd.Tasks.Add(new SrcTask { Id = "5", Cat = "C" });
+        var gg = Ask.Groups(gd, "2026-12-15");
+        check(gg.Count == 4 && gg[0].Key == Lang.T("今天", "Today") && gg[0].Value.Count == 0 && gg[1].Key == "A" && gg[1].Value.Count == 2 && gg[1].Value[0].Id == "1" && gg[1].Value[1].Id == "2"
+            && gg[2].Key == "B" && gg[2].Value.Count == 1 && gg[2].Value[0].Id == "4" && gg[3].Key == "C" && gg[3].Value[0].Id == "5", "ask groups order");
+        check(Ask.Groups(null, "2026-12-15").Count == 0 && Ask.Groups(new SrcDay(), "2026-12-15").Count == 0, "ask groups empty");
         Directory.Delete(Store.Dir, true);
         Console.WriteLine(fail == 0 ? "SELFTEST OK" : "SELFTEST FAILED " + fail);
         return fail == 0 ? 0 : 1;

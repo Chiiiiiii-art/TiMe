@@ -218,7 +218,7 @@ class SettingsForm : Form
         Text = Lang.T("設定", "Settings"); ClientSize = new Size(W, 490);
         Theme.Apply(this);
         Controls.Add(new Label { Text = Lang.T("設定", "Settings"), Font = Theme.UI(20f, FontStyle.Bold), Left = 22, Top = 14, Width = 300, Height = 40, BackColor = Color.Transparent, UseMnemonic = false });
-        tabs = new Seg(new[] { Lang.T("外觀", "Look"), Lang.T("行為", "Behavior"), Lang.T("一般", "General") }) { Left = 22, Top = 62, Width = W - 44, Height = 32 };
+        tabs = new Seg(new[] { Lang.T("外觀", "Look"), Lang.T("行為", "Behavior"), Lang.T("一般", "General"), Lang.T("任務來源", "Task Source") }) { Left = 22, Top = 62, Width = W - 44, Height = 32 };
         Controls.Add(tabs);
 
         // ---- 外觀 ----
@@ -288,6 +288,20 @@ class SettingsForm : Form
         c.Parent.Controls.Add(rs);
         var ver = new Label { Text = "TiMe " + Updater.Version, Font = Theme.UI(9f), ForeColor = Theme.Tertiary, BackColor = Color.Transparent, AutoSize = false, TextAlign = ContentAlignment.MiddleRight, Left = W - 18 - 140, Top = rs.Top, Width = 140, Height = rs.Height };
         c.Parent.Controls.Add(ver);
+
+        // ---- 任務來源 ----
+        c = NewPage();
+        Func<string, bool, RoundField> fld = delegate(string val, bool secret)
+        {
+            var rf = new RoundField { Width = 250, Height = 32, Font = Theme.UI(10f) };
+            rf.Box.Text = val; rf.Box.UseSystemPasswordChar = secret; return rf;
+        };
+        var su = fld(Settings.SourceUrl, false);
+        su.Box.TextChanged += delegate { Settings.SourceUrl = su.Box.Text.Trim(); changed("source"); };
+        Row(c, "URL", su);
+        var st = fld(Settings.SourceToken, true);
+        st.Box.TextChanged += delegate { Settings.SourceToken = st.Box.Text.Trim(); changed("source"); };
+        Row(c, "Token", st);
 
         tabs.Changed += delegate { SelectTab(tabs.Index); };
         SelectTab(0);
