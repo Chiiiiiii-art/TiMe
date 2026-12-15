@@ -94,8 +94,10 @@ static class Source
         return new JavaScriptSerializer().Serialize(m);
     }
 
+    // 只排進 pending.tsv（以 start 去重）；送出由呼叫端在背景執行緒呼叫 Flush
     public static void Report(Rec r)
     {
+        if (!Enabled) return;
         lock (gate)
         {
             try
@@ -105,29 +107,45 @@ static class Source
                 if (!(File.Exists(PendingPath) && Array.Exists(File.ReadAllLines(PendingPath, Encoding.UTF8), delegate(string l) { return l.StartsWith(key); })))
                     File.AppendAllText(PendingPath, r.ToLine() + "\n", new UTF8Encoding(false));
             }
-            catch { return; }
+            catch { }
         }
-        Flush();
     }
 
+    static int flushing;
     public static void Flush()
     {
-        lock (gate)
+        if (System.Threading.Interlocked.Exchange(ref flushing, 1) == 1) return; // 不重入
+        try
         {
-            if (!File.Exists(PendingPath)) return;
-            var left = new List<string>(File.ReadAllLines(PendingPath, Encoding.UTF8));
+            string[] snap;
+            lock (gate) { try { if (!File.Exists(PendingPath)) return; snap = File.ReadAllLines(PendingPath, Encoding.UTF8); } catch { return; } }
+            int done = 0;
             try
             {
-                while (left.Count > 0)
+                foreach (var line in snap)
                 {
-                    var r = Rec.Parse(left[0]);
-                    if (r != null) Http("POST", Url("time"), Body(r)); // 壞行直接丟棄
-                    left.RemoveAt(0);
+                    var r = Rec.Parse(line);
+                    if (r != null) Http("POST", Url("time"), Body(r)); // 壞行直接丟棄；HTTP 不持鎖
+                    done++;
                 }
             }
             catch { }
-            File.WriteAllText(PendingPath, left.Count == 0 ? "" : string.Join("\n", left.ToArray()) + "\n", new UTF8Encoding(false));
+            if (done == 0) return;
+            lock (gate)
+            {
+                try
+                {
+                    // 只有 Flush 會刪行（且不重入），所以目前檔案開頭 done 行就是已送出的；期間 Report 附加的行保留
+                    var cur = new List<string>(File.ReadAllLines(PendingPath, Encoding.UTF8));
+                    cur.RemoveRange(0, Math.Min(done, cur.Count));
+                    string tmp = PendingPath + ".tmp";
+                    File.WriteAllText(tmp, cur.Count == 0 ? "" : string.Join("\n", cur.ToArray()) + "\n", new UTF8Encoding(false));
+                    File.Replace(tmp, PendingPath, null);
+                }
+                catch { }
+            }
         }
+        finally { flushing = 0; }
     }
 
     public static int SelfTest(Action<bool, string> check)
@@ -156,20 +174,31 @@ static class Source
             fail = false; calls.Clear(); Source.Flush();
             check(calls.Count == 2 && calls[0].Contains("\"start\":\"2026-12-08T09:00:00\"") && calls[1].Contains("\"kind\":\"fun\"") && calls[0].StartsWith("POST https://x.test/api?time "), "flush order");
             check(File.ReadAllText(pp).Trim() == "", "flush empties");
-            Source.Report(r1); check(calls.Count == 3 && File.ReadAllText(pp).Trim() == "", "report sends at once");
+            Source.Report(r1); check(calls.Count == 2 && File.ReadAllLines(pp).Length == 1, "report only queues");
+            Source.Flush(); check(calls.Count == 3 && File.ReadAllText(pp).Trim() == "", "flush sends queued");
 
-            fail = true; Source.Report(r1); Source.Report(r2); Source.Report(r3);
-            fail = false; failAt = 0; calls.Clear(); failAt = 2; Source.Flush();
+            Source.Report(r1); Source.Report(r2); Source.Report(r3);
+            fail = false; calls.Clear(); failAt = 2; Source.Flush();
             var left = File.ReadAllLines(pp);
             check(calls.Count == 2 && left.Length == 2 && left[0].StartsWith(Rec.FmtTime(r2.Start)) && left[1].StartsWith(Rec.FmtTime(r3.Start)), "flush stops at failure");
             failAt = -1; Source.Flush(); check(File.ReadAllText(pp).Trim() == "", "flush resumes");
 
             string body = Body(r1);
             check(body.Contains("\"taskId\":\"abc\"") && body.Contains("\"kind\":\"work\"") && body.Contains("\"name\":\"讀\"") && body.Contains("\"step\":null") && body.Contains("\"seconds\":3600"), "body fields");
-            Settings.SourceToken = "a b&"; calls.Clear(); fail = false; Source.Report(r3);
+            Settings.SourceToken = "a b&"; calls.Clear(); fail = false; Source.Report(r3); Source.Flush();
             check(calls.Count == 1 && calls[0].Contains("time&t=a%20b%26"), "token appended");
 
             Settings.SourceToken = "";
+            // Flush 進行中 Report 附加的行要留下；Flush 不重入
+            var r4 = new Rec { Start = t0.AddHours(6), End = t0.AddHours(7), Seconds = 5, Name = "late" };
+            Source.Report(r1); calls.Clear(); bool inner = false; failAt = -1; fail = false;
+            Http = delegate(string m, string u, string b) { calls.Add(b); if (!inner) { inner = true; Source.Report(r4); Source.Flush(); } return "{}"; };
+            Source.Flush();
+            var after = File.ReadAllLines(pp);
+            check(calls.Count == 1 && after.Length == 1 && after[0].StartsWith(Rec.FmtTime(r4.Start)), "append during flush survives, no reentry");
+            Settings.SourceUrl = ""; Source.Report(r1); check(File.ReadAllLines(pp).Length == 1, "report no-op when disabled");
+            Settings.SourceUrl = "https://x.test/api?"; Http = oldHttp; Http = delegate(string m, string u, string b) { throw new Exception("x"); };
+            File.Delete(pp);
             Today = d; fail = true; Refresh(); check(Today == d, "refresh failure keeps Today");
             fail = false; Http = delegate(string m, string u, string b) { return "{\"tasks\":[]}"; }; Refresh(); check(Today != d && Today.Tasks.Count == 0, "refresh success replaces");
             Http = delegate(string m, string u, string b) { return "garbage"; }; var keep = Today; Refresh(); check(Today == keep, "refresh garbage keeps Today");
