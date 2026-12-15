@@ -983,23 +983,36 @@ class Seg : Control
     }
     protected override void OnMouseDown(MouseEventArgs e)
     {
-        int i = Math.Max(0, Math.Min(items.Length - 1, e.X * items.Length / Math.Max(1, Width)));
+        var ed = Edges(); int i = items.Length - 1;
+        for (int k = 0; k < items.Length; k++) if (e.X < ed[k + 1]) { i = k; break; }
         if (i != index) { index = i; Invalidate(); if (Changed != null) Changed(this, EventArgs.Empty); }
+    }
+    // 各段邊界：平均分；若有標籤（粗體）放不下，改依文字寬度加相同留白，繪製與點擊共用
+    float[] Edges()
+    {
+        int n = items.Length; float d = Pill.Dpi, total = Width - 4f, eq = total / n, need = 0; var m = new float[n]; var ed = new float[n + 1];
+        using (var f = Theme.UI(Font.SizeInPoints, FontStyle.Bold))
+            for (int i = 0; i < n; i++) { m[i] = TextRenderer.MeasureText(items[i], f, new Size(int.MaxValue, 100), TextFormatFlags.NoPadding).Width; need += m[i]; if (m[i] + 24 * d > eq) eq = -1; }
+        ed[0] = 2;
+        if (eq > 0) { for (int i = 0; i < n; i++) ed[i + 1] = 2 + (i + 1) * total / n; return ed; }
+        float pad = Math.Max(0f, (total - need) / n);
+        for (int i = 0; i < n; i++) ed[i + 1] = ed[i] + m[i] + pad;
+        ed[n] = 2 + total; return ed;
     }
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics; g.Clear(Parent.BackColor); g.SmoothingMode = SmoothingMode.AntiAlias;
-        float d = Pill.Dpi, w = (Width - 4f) / items.Length;
+        float d = Pill.Dpi; var ed = Edges();
         Theme.Fill(g, new RectangleF(0, 0, Width, Height), 9 * d, Color.FromArgb(227, 227, 232));
-        var sel = new RectangleF(2 + w * index, 2, w, Height - 4);
+        var sel = new RectangleF(ed[index], 2, ed[index + 1] - ed[index], Height - 4);
         Theme.Fill(g, new RectangleF(sel.X, sel.Y + 1, sel.Width, sel.Height), 7 * d, Color.FromArgb(20, 0, 0, 0)); // 陰影
         Theme.Fill(g, sel, 7 * d, Color.White);
         for (int i = 0; i < items.Length; i++)
         {
             if (i > 0 && i != index && i != index + 1) // 未選取的區段之間的細分隔線
-                using (var p = new Pen(Color.FromArgb(205, 205, 210))) g.DrawLine(p, 2 + w * i, Height * 0.3f, 2 + w * i, Height * 0.7f);
+                using (var p = new Pen(Color.FromArgb(205, 205, 210))) g.DrawLine(p, ed[i], Height * 0.3f, ed[i], Height * 0.7f);
             using (var f = Theme.UI(Font.SizeInPoints, i == index ? FontStyle.Bold : FontStyle.Regular))
-                TextRenderer.DrawText(g, items[i], f, Rectangle.Round(new RectangleF(2 + w * i, 0, w, Height)), Theme.Text, Theme.Center);
+                TextRenderer.DrawText(g, items[i], f, Rectangle.Round(new RectangleF(ed[i], 0, ed[i + 1] - ed[i], Height)), Theme.Text, Theme.Center);
         }
     }
 }

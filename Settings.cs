@@ -362,13 +362,14 @@ class SettingsForm : Form
         tabs.Changed += delegate { SelectTab(tabs.Index); };
         SelectTab(0);
         Theme.Fit(this); fitted = true;
+        FormClosing += delegate { foreach (var a in pend.ToArray()) a(); };
         FormClosed += delegate { foreach (var im in icons) im.Dispose(); icons.Clear(); };
         FormClosed += delegate { foreach (var f in fontCache.Values) f.Dispose(); fontCache.Clear(); };
     }
 
     // ---- 提醒頁：開關展開時整張卡片重排（列高一致，分隔線才對得齊）----
     public static Func<List<OpenApp>> ListApps = Watch.OpenApps;
-    Card rc; List<OpenApp> apps = new List<OpenApp>(); List<Image> icons = new List<Image>(); bool fitted, remBuilt;
+    Card rc; List<OpenApp> apps = new List<OpenApp>(); List<Image> icons = new List<Image>(); bool fitted, remBuilt; List<Action> pend = new List<Action>(); // 目前這批類別欄位的存檔動作，關視窗時一起跑
 
     static Control Mins(int val, string unit, string placeholder, int lo, int hi, Action<int> set)
     {
@@ -394,7 +395,7 @@ class SettingsForm : Form
         var c = rc;
         c.Left = 18; c.Top = 0; c.Width = W - 56; c.Rows = 0; c.Height = 0; // 寬度留出捲軸
         foreach (Control k in new List<Control>(c.Controls.Cast<Control>())) { c.Controls.Remove(k); k.Dispose(); }
-        foreach (var im in icons) im.Dispose(); icons.Clear();
+        foreach (var im in icons) im.Dispose(); icons.Clear(); pend.Clear();
 
         var wk = new Toggle { Checked = Settings.WorkOn };
         wk.Changed += delegate { Settings.WorkOn = wk.Checked; if (wk.Checked) apps = ListApps(); Mark(); BeginInvoke(new Action(BuildReminders)); };
@@ -417,7 +418,7 @@ class SettingsForm : Form
                     else { if (Settings.WorkApps.TryGetValue(exe, out old) && old == v) return; Settings.WorkApps[exe] = v; }
                     Mark();
                 };
-                cb.Box.Leave += delegate { put(); };
+                cb.Box.Leave += delegate { put(); }; pend.Add(put);
                 cb.Box.KeyDown += delegate(object o, KeyEventArgs ke) { if (ke.KeyCode == Keys.Enter) { put(); ke.SuppressKeyPress = true; } };
                 var arrow = new Label { Text = "▾", Font = Theme.UI(10f), ForeColor = Theme.Secondary, BackColor = Color.White, AutoSize = false, TextAlign = ContentAlignment.MiddleCenter, Left = 126, Top = 4, Width = 22, Height = 24, Cursor = Cursors.Hand };
                 arrow.Click += delegate // 選單：關＋類別；也可以直接在欄位打新類別
