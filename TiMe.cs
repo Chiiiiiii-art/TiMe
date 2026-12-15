@@ -88,6 +88,7 @@ static class Store
             + (t.SegStart.HasValue ? Rec.FmtTime(t.SegStart.Value) : "") + "\t" + Rec.Clean(t.Name)
             + "\t" + Rec.Clean(t.Cat) + "\t" + Rec.Clean(t.TaskId) + "\t" + t.Step + "\t" + Rec.Clean(t.Kind), Encoding.UTF8);
     }
+    public static DateTime StateTime() { return File.GetLastWriteTime(Path.Combine(Dir, "state.tsv")); }
     public static void LoadState(Timer2 t, string file = "state.tsv")
     {
         string StatePath = Path.Combine(Dir, file);
@@ -139,6 +140,8 @@ class Timer2
         Active = false; SegStart = null; Accum = 0; Name = ""; Cat = ""; TaskId = ""; Step = -1; Kind = "work";
         return r;
     }
+    // 在過去某一刻結束（閒置起點、上次存檔）：之後的不算，也不會變負數
+    public Rec StopAt(DateTime at) { var r = Stop(at); r.Seconds = Math.Max(0, r.Seconds); return r; }
     public static string Hm(long s) { return (s / 3600) + ":" + (s / 60 % 60).ToString("00"); }
 }
 
@@ -1341,6 +1344,8 @@ class App : ApplicationContext
         recs = Store.Load();
         Store.LoadState(t);
         held = new Timer2(); Store.LoadState(held, "held.tsv"); if (!held.Active) held = null;
+        // 重開時還在娛樂段：引擎已不記得，就在上次存檔那刻結束它，被暫停的工作放回來、維持暫停
+        if (t.Active && t.Kind == "fun") { EndFun(Store.StateTime(), false); SaveHeld(); Store.SaveState(t); }
 
         BuildMenu();
 
@@ -1360,7 +1365,11 @@ class App : ApplicationContext
         srcTick.Interval = 600000; srcTick.Tick += delegate { RefreshSource(); }; srcTick.Start(); // 每 10 分鐘更新今天的任務
         RefreshSource();
         Engine = new NudgeEngine(MakeCfg());
-        watchTick.Interval = 5000; watchTick.Tick += delegate { Run(Engine.Tick(Watch.Take(), View())); }; watchTick.Start();
+        watchTick.Interval = 5000; watchTick.Tick += delegate
+        {
+            try { Run(Engine.Tick(Watch.Take(), View())); }
+            catch (Exception ex) { NudgeLog(ex); } // 這一拍跳過，不跳錯誤視窗
+        }; watchTick.Start();
         Update();
 
         // 再點一次 exe：讓膠囊閃一下、展開，告訴使用者「我在這」
@@ -1430,7 +1439,7 @@ class App : ApplicationContext
         else
         {
             AddBtn(t.Paused ? GPlay : GPause, t.Paused ? Lang.T("繼續", "Resume") : Lang.T("暫停", "Pause"), TogglePause, t.Paused ? 1 : 0);
-            AddBtn(GReset, Lang.T("重設", "Reset"), ResetTimer, 0);
+            if (t.Kind != "fun") AddBtn(GReset, Lang.T("重設", "Reset"), ResetTimer, 0); // 娛樂段不重設
             AddBtn(GSave, Lang.T("完成", "Done"), StopAndSave, 0);
             AddBtn(GCancel, Lang.T("捨棄", "Discard"), CancelTimer, 2);
             if (t.Kind == "fun") pill.Buttons.Add(new Pill.Btn { Text = Lang.T("這是工作", "It's Work"), Tip = "", Kind = 0, Do = delegate { Bubble.Dismiss(); Run(Engine.ItsWork()); } }); // P4
@@ -1541,6 +1550,8 @@ class App : ApplicationContext
         };
         return c;
     }
+    // 只記例外型別與堆疊，不含視窗標題
+    static void NudgeLog(Exception ex) { try { Directory.CreateDirectory(Store.Dir); File.WriteAllText(Path.Combine(Store.Dir, "nudge.log"), DateTime.Now.ToString("s") + " " + ex.GetType().Name + "\n" + ex.StackTrace); } catch { } }
     TimerView View() { return new TimerView { Active = t.Active, Paused = t.Paused, TaskId = t.TaskId, Cat = t.Cat, Kind = t.Kind }; }
     void SaveHeld() { Store.SaveState(held ?? new Timer2(), "held.tsv"); }
 
@@ -1558,19 +1569,19 @@ class App : ApplicationContext
                         : Lang.T("還在做「", "Still on \"") + TaskName(t.TaskId, t.Name) + Lang.T("」？", "\"?");
                     flashUntil = Environment.TickCount + 10000; break;
                 case Act.PillClear: flash = null; break;
-                case Act.PauseWork: if (t.Active && t.Kind == "work") { t.Pause(now); held = t; t = new Timer2(); } break;
+                case Act.PauseWork: if (t.Active && t.Kind != "fun") { t.Pause(now); held = t; t = new Timer2(); } break;
                 case Act.StartFun: if (!t.Active) t.Start(now, a.Arg, "", "", -1, "fun"); break;
                 case Act.EndFun: EndFun(a.At == DateTime.MinValue ? now : a.At, a.Arg == "work"); break;
                 case Act.ResumeWork: ResumeWork(a.Id, a.Arg, now); break;
                 case Act.TrimIdle: if (t.Active) t.Accum -= Math.Min(a.Sec, t.Elapsed(now)); break; // 等於在離開時暫停、現在繼續
                 case Act.StopAt: if (t.Active && t.Kind == "work") Finish(a.At); break;
             }
-        Store.SaveState(t); SaveHeld(); Update(); RefreshRecords();
+        SaveHeld(); Store.SaveState(t); Update(); RefreshRecords();
     }
     // 結束目前這段並存檔、寫回；結束時間之後的不算
     void Finish(DateTime at)
     {
-        var r = t.Stop(at); r.Seconds = Math.Max(0, r.Seconds);
+        var r = t.StopAt(at);
         recs.Add(r); Store.Save(recs); ReportRec(r);
     }
     // 娛樂段結束；改歸工作時掛到被暫停的任務上（沒有就用網站名）。被暫停的工作放回來，先維持暫停，要不要繼續由 ResumeWork 決定
@@ -1643,7 +1654,7 @@ class App : ApplicationContext
         if (!t.Active || t.Kind != "fun") return false;
         if (save) Finish(DateTime.Now); else t.Stop(DateTime.Now);
         if (held != null) { t = held; held = null; }
-        Store.SaveState(t); SaveHeld(); Update(); RefreshRecords();
+        SaveHeld(); Store.SaveState(t); Update(); RefreshRecords();
         return true;
     }
 
@@ -1794,7 +1805,7 @@ class App : ApplicationContext
         }
         p.Buttons.Clear(); p.Seconds = 42 * 60; p.Label = "Facebook"; p.Muted = true;
         p.Preview(0, 0, Color.FromArgb(235, 235, 240), -1).Save(Path.Combine(dir, "p_P1.png"));
-        btn("pause", "", 0); btn("reset", "", 0); btn("check", "", 0); btn("x", "", 2); p.Buttons.Add(new Pill.Btn { Text = Lang.T("這是工作", "It's Work"), Tip = "", Do = delegate { } }); btn("more", "", 0);
+        btn("pause", "", 0); btn("check", "", 0); btn("x", "", 2); p.Buttons.Add(new Pill.Btn { Text = Lang.T("這是工作", "It's Work"), Tip = "", Do = delegate { } }); btn("more", "", 0);
         p.Preview(1, 0, Color.FromArgb(235, 235, 240), 4).Save(Path.Combine(dir, "p_P4.png"));
         p.Preview(1, 1, Color.FromArgb(20, 20, 24), 4).Save(Path.Combine(dir, "p_P4_dark.png"));
         Settings.Mirror = true; p.Restyle(); p.Preview(1, 0, Color.FromArgb(235, 235, 240), -1).Save(Path.Combine(dir, "p_P4_mirror.png")); Settings.Mirror = false; p.Restyle();
@@ -1820,6 +1831,8 @@ class App : ApplicationContext
         tm.Resume(t0.AddMinutes(60));
         var r = tm.Stop(t0.AddMinutes(75));
         check(r.Seconds == 2700 && r.Name == "寫報告" && r.Start == t0, "stop rec");
+        var ts = new Timer2(); ts.Start(t0, "f", "", "", -1, "fun"); check(ts.StopAt(t0.AddMinutes(10)).Seconds == 600, "stop at past moment");
+        ts.Start(t0, "f"); check(ts.StopAt(t0.AddMinutes(-5)).Seconds == 0, "stop at before start not negative");
         check(Timer2.Hm(3725) == "1:02" && Timer2.Hm(0) == "0:00" && Timer2.Hm(36000) == "10:00", "Hm");
         var back = Rec.Parse(new Rec { Start = t0, End = t0.AddHours(1), Seconds = 3600, Name = "a\tb" }.ToLine());
         check(back != null && back.Seconds == 3600 && back.Name == "a b" && back.End == t0.AddHours(1), "roundtrip");
