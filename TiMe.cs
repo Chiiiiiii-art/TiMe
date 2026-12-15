@@ -60,7 +60,6 @@ static class Store
 {
     public static string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TiMe");
     static string LogPath { get { return Path.Combine(Dir, "log.tsv"); } }
-    static string StatePath { get { return Path.Combine(Dir, "state.tsv"); } }
 
     public static List<Rec> Load()
     {
@@ -80,16 +79,18 @@ static class Store
         if (File.Exists(LogPath)) File.Replace(tmp, LogPath, null); else File.Move(tmp, LogPath);
     }
     // 執行中狀態: 首次開始時間 \t 已累積秒數 \t 本段開始(空=暫停中) \t 名稱 \t 類別 \t 任務 \t 步驟 \t 種類
-    public static void SaveState(Timer2 t)
+    // file：state.tsv＝正在跑的；held.tsv＝被娛樂段暫停、收起來的工作
+    public static void SaveState(Timer2 t, string file = "state.tsv")
     {
-        Directory.CreateDirectory(Dir);
+        Directory.CreateDirectory(Dir); string StatePath = Path.Combine(Dir, file);
         if (!t.Active) { if (File.Exists(StatePath)) File.Delete(StatePath); return; }
         File.WriteAllText(StatePath, Rec.FmtTime(t.FirstStart) + "\t" + t.Accum + "\t"
             + (t.SegStart.HasValue ? Rec.FmtTime(t.SegStart.Value) : "") + "\t" + Rec.Clean(t.Name)
             + "\t" + Rec.Clean(t.Cat) + "\t" + Rec.Clean(t.TaskId) + "\t" + t.Step + "\t" + Rec.Clean(t.Kind), Encoding.UTF8);
     }
-    public static void LoadState(Timer2 t)
+    public static void LoadState(Timer2 t, string file = "state.tsv")
     {
+        string StatePath = Path.Combine(Dir, file);
         try
         {
             if (!File.Exists(StatePath)) return;
@@ -154,9 +155,11 @@ class Pill : Form
     const int WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x8000000, WS_EX_TOPMOST = 0x8;
 
     // Kind: 0 一般、1 主要動作（藍色玻璃）、2 破壞性動作（hover 變紅）
-    public class Btn { public string Glyph, Tip; public Action Do; public Rectangle R; public int Kind; public float H; } // H：hover 淡入程度
+    public class Btn { public string Glyph, Tip, Text; public Action Do; public Rectangle R; public int Kind; public float H; } // H：hover 淡入程度
     public List<Btn> Buttons = new List<Btn>();
     public Color Dot = Color.Gray;
+    // 名稱處的安靜文字（娛樂段網站名、P2/P3）；Muted＝低調色
+    public string Label = ""; public bool Muted;
     static readonly Color[] CatPalette = { Color.FromArgb(0, 122, 255), Color.FromArgb(175, 82, 222), Color.FromArgb(255, 149, 0), Color.FromArgb(48, 176, 199), Color.FromArgb(255, 45, 85), Color.FromArgb(162, 132, 94), Color.FromArgb(88, 86, 214), Color.FromArgb(52, 199, 89) };
     // 類別顏色：依在來源類別清單裡的順序取固定色盤；不認得的類別用灰色
     public static Color CatColor(string cat)
@@ -220,7 +223,7 @@ class Pill : Form
     public Rectangle PillBounds { get { return new Rectangle(Left + pillX, Top, pillW, Height); } }
     float zoom = 1f;
     public float Zoom { get { return zoom; } }
-    Font TimeFont, IconFont;
+    Font TimeFont, IconFont, LabelFont;
     public static readonly string IconFamily = PickIconFamily();
     static string PickIconFamily()
     {
@@ -313,12 +316,13 @@ class Pill : Form
     Font TryFont(string name, FontStyle st) { try { return new Font(name, 13f * Zoom, st); } catch { return null; } }
     void MakeFonts()
     {
-        if (TimeFont != null) { TimeFont.Dispose(); IconFont.Dispose(); }
+        if (TimeFont != null) { TimeFont.Dispose(); IconFont.Dispose(); LabelFont.Dispose(); }
         FontStyle st = Settings.Bold ? FontStyle.Bold : FontStyle.Regular;
         Font f = Settings.FontName != "" && HasFamily(Settings.FontName) ? (TryFont(Settings.FontName, st) ?? TryFont(Settings.FontName, FontStyle.Regular)) : null;
         if (f == null && HasFamily("Segoe UI Variable Display")) f = TryFont(Settings.Bold ? "Segoe UI Variable Display Semibold" : "Segoe UI Variable Display", FontStyle.Regular);
         TimeFont = f ?? new Font("Segoe UI", 13f * Zoom, st);
         IconFont = new Font(IconFamily, 10.5f * Zoom);
+        LabelFont = Theme.UI(10.5f * Zoom);
     }
     int laidMirror = -1;
     // 設定改了（字體、方向、秒數…）：重做字體與版面。換方向時，收合的膠囊留在原地
@@ -376,9 +380,12 @@ class Pill : Form
     int Lead { get { return Settings.ShowDot ? S(26) : S(14); } } // 狀態圓點佔的邊
     string CollapsedText { get { return Settings.Seconds == 1 ? Hm + ":00" : Hm; } }
     string ExpandedText { get { return Settings.Seconds == 2 ? Hm : Hm + ":00"; } }
-    int WidthFor(bool hover, int buttons, string text) { return Lead + TimeWidth(text) + (hover ? S(6) + buttons * S(30) : 0) + S(12) + 2 * M; }
+    int LabelW { get { return Label == "" || LabelFont == null ? 0 : Math.Min(S(260), TextRenderer.MeasureText(Label, LabelFont).Width) + S(6); } }
+    int BtnW(Btn b) { return b.Text == null ? S(30) : TextRenderer.MeasureText(b.Text, LabelFont).Width + S(20); } // 文字鈕寬度跟著文字
+    int BtnsW() { int w = 0; foreach (var b in Buttons) w += BtnW(b); return w; }
+    int WidthFor(bool hover, int btnsW, string text) { return Lead + LabelW + TimeWidth(text) + (hover ? S(6) + btnsW : 0) + S(12) + 2 * M; }
     // 展開後最寬的寬度：貼邊時預留這麼多空間，展開才能永遠往右長
-    public int MaxWidth { get { return WidthFor(true, 5, "00:00:00"); } }
+    public int MaxWidth { get { return WidthFor(true, Math.Max(5 * S(30), BtnsW()), "00:00:00"); } }
 
     // 左邊永遠不動，控制按鈕一律從右邊長出來，時間不會跳
     public void Layout2()
@@ -386,16 +393,18 @@ class Pill : Form
         if (TimeFont == null) return;
         int h = S(36) + 2 * M, bw = S(30);
         string full = ExpandedText; // 展開時多出秒數
-        int wc = WidthFor(false, 0, CollapsedText), we = WidthFor(true, Buttons.Count, full);
+        int wc = WidthFor(false, 0, CollapsedText), we = WidthFor(true, BtnsW(), full);
         int w = wc + (int)Math.Round((we - wc) * reveal); // reveal 可略超過 1：回彈
         // 向右展開：按鈕貼著左緣排；向左展開（左右相反）：貼著右緣、往左排
         int ww = glass != null ? Math.Max(we + S(20), w) : w; // 玻璃模式：視窗固定在展開寬度（多留一點給彈簧回彈）
         pillW = w; pillX = Settings.Mirror ? ww - w : 0;
-        int edge = M + Lead + TimeWidth(full) + S(6);
+        int edge = M + Lead + LabelW + TimeWidth(full) + S(6), off = 0;
         for (int i = 0; i < Buttons.Count; i++)
         {
-            int x = Settings.Mirror ? pillX + w - edge - (i + 1) * bw + S(1) : edge + i * bw;
-            Buttons[i].R = new Rectangle(x, M + S(4), bw - S(2), S(36) - S(8));
+            int bwi = BtnW(Buttons[i]);
+            int x = Settings.Mirror ? pillX + w - edge - off - bwi + S(1) : edge + off;
+            Buttons[i].R = new Rectangle(x, M + S(4), bwi - S(2), S(36) - S(8));
+            off += bwi;
         }
         overDirty = true;
         bool moved = ww != Width || h != Height;
@@ -459,7 +468,11 @@ class Pill : Form
         float hw = g.MeasureString(Hm, TimeFont, PointF.Empty, sf).Width, secW = g.MeasureString(":00", TimeFont, PointF.Empty, sf).Width;
         float secA = Settings.Seconds == 1 ? 1f : Settings.Seconds == 2 ? 0f : r; // 秒數：一律／隱藏／跟著展開淡入
         // 向左展開時整段時間靠右對齊，秒數長出來時分跟著往左讓
-        float tx = mir ? pillX + pillW - M - Lead - S(1) - hw - secW * secA : M + Lead + S(1);
+        int lw = LabelW;
+        float tx = mir ? pillX + pillW - M - Lead - S(1) - hw - secW * secA : M + Lead + S(1) + lw;
+        if (lw > 0)
+            using (var br = new SolidBrush(Color.FromArgb(Muted ? alpha * 3 / 5 : alpha, ink)))
+            using (var lf = (StringFormat)sf.Clone()) { lf.Trimming = StringTrimming.EllipsisCharacter; g.DrawString(Label, LabelFont, br, new RectangleF(mir ? tx - lw : M + Lead + S(1), 0, lw - S(6), Height), lf); }
         using (var br = new SolidBrush(Color.FromArgb(alpha, ink))) g.DrawString(Hm, TimeFont, br, new RectangleF(tx, 0, S(300), Height), sf);
         if (secA > 0)
             using (var br = new SolidBrush(Color.FromArgb((int)(alpha * secA), ink)))
@@ -477,12 +490,18 @@ class Pill : Form
             if (b == pressed && b == hot) d -= S(3); // 按下時微縮，像真實按鈕
             float h = glass != null ? b.H : (b == hot ? 1f : 0f);
             Color tint = b.Kind == 1 ? acc : b.Kind == 2 ? red : ink;
-            if (h > 0.01f) // hover：淡淡的圓底，主要／破壞性動作帶自己的顏色
+            if (h > 0.01f && b.Text == null) // hover：淡淡的圓底，主要／破壞性動作帶自己的顏色
             {
                 Color hb = b.Kind == 0 ? Theme.Mix(Color.Black, Color.White, dark) : tint;
                 using (var br = new SolidBrush(Color.FromArgb((int)((b.Kind == 0 ? 20 + 26 * dark : 40 + 20 * dark) * h * ba), hb))) g.FillEllipse(br, cx - d / 2, cy - d / 2, d, d);
             }
             Color fg = b.Kind == 2 ? Theme.Mix(ink, red, h) : tint; // 捨棄平常跟其他鈕一樣，指到才轉紅
+            if (b.Text != null)
+            {
+                if (h > 0.01f) Theme.Fill(g, b.R, b.R.Height / 2f, Color.FromArgb((int)((20 + 26 * dark) * h * ba), Theme.Mix(Color.Black, Color.White, dark)));
+                using (var br = new SolidBrush(Color.FromArgb(a, fg))) using (var cf = (StringFormat)sf.Clone()) { cf.Alignment = StringAlignment.Center; g.DrawString(b.Text, LabelFont, br, new RectangleF(b.R.X, M, b.R.Width, Height - 2 * M), cf); }
+                continue;
+            }
             DrawIcon(g, b.Glyph, cx, cy, S(12.5f) * (0.75f + 0.25f * ba), Color.FromArgb(a, fg));
         }
         g.ResetClip();
@@ -1321,6 +1340,7 @@ class App : ApplicationContext
     {
         recs = Store.Load();
         Store.LoadState(t);
+        held = new Timer2(); Store.LoadState(held, "held.tsv"); if (!held.Active) held = null;
 
         BuildMenu();
 
@@ -1339,6 +1359,8 @@ class App : ApplicationContext
         SystemEvents.DisplaySettingsChanged += delegate { pill.KeepOnScreen(); };
         srcTick.Interval = 600000; srcTick.Tick += delegate { RefreshSource(); }; srcTick.Start(); // 每 10 分鐘更新今天的任務
         RefreshSource();
+        Engine = new NudgeEngine(MakeCfg());
+        watchTick.Interval = 5000; watchTick.Tick += delegate { Run(Engine.Tick(Watch.Take(), View())); }; watchTick.Start();
         Update();
 
         // 再點一次 exe：讓膠囊閃一下、展開，告訴使用者「我在這」
@@ -1411,9 +1433,14 @@ class App : ApplicationContext
             AddBtn(GReset, Lang.T("重設", "Reset"), ResetTimer, 0);
             AddBtn(GSave, Lang.T("完成", "Done"), StopAndSave, 0);
             AddBtn(GCancel, Lang.T("捨棄", "Discard"), CancelTimer, 2);
+            if (t.Kind == "fun") pill.Buttons.Add(new Pill.Btn { Text = Lang.T("這是工作", "It's Work"), Tip = "", Kind = 0, Do = delegate { Bubble.Dismiss(); Run(Engine.ItsWork()); } }); // P4
         }
+        // 名稱處：P2/P3 暫時文字 10 秒，其餘時間娛樂段顯示網站名（P1，低調色）
+        if (flash != null && Environment.TickCount - flashUntil >= 0) flash = null;
+        string lbl = flash ?? (t.Active && t.Kind == "fun" ? t.Name : "");
+        bool relabel = lbl != pill.Label; pill.Label = lbl; pill.Muted = flash == null;
         AddBtn(GMore, Lang.T("更多", "More"), ShowMenu, 0); // 任何狀態都到得了選單
-        pill.Layout2();
+        pill.Layout2(); if (relabel) pill.KeepOnScreen();
         tray.Text = t.Active ? ("TiMe " + Timer2.Hm(s) + (t.Paused ? Lang.T(" 已暫停", " paused") : "") + (t.Name != "" ? " - " + t.Name : "")) : "TiMe";
         if (++ticks % 5 == 0) pill.ReassertTopmost(); // 工作列等視窗可能搶走最上層
     }
@@ -1445,6 +1472,7 @@ class App : ApplicationContext
     void StartNew()
     {
         if (t.Active) return;
+        Engine.UserChanged();
         string name = Prompt();
         if (name == null) return; // 按取消
         if (Ask.Picked != null) { StartTask(Ask.Picked); return; }
@@ -1471,26 +1499,154 @@ class App : ApplicationContext
     }
     void TogglePause()
     {
+        if (TakeOverFun(true)) return;
         if (t.Paused) t.Resume(DateTime.Now); else t.Pause(DateTime.Now);
         Store.SaveState(t); Update();
     }
     void ResetTimer()
     {
+        Engine.UserChanged();
         if (Ask.Show(Lang.T("要重設計時嗎？", "Reset the timer?"), Lang.T("目前的 ", "The current ") + Timer2.Hm(t.Elapsed(DateTime.Now)) + Lang.T(" 不會被記錄，計時會從 0:00 重新開始。", " won't be logged and the timer restarts at 0:00."), Lang.T("重設", "Reset"), 2, null) == null) return;
         t.Reset(DateTime.Now); Store.SaveState(t); Update();
     }
     void CancelTimer()
     {
         if (Ask.Show(Lang.T("要捨棄這段計時嗎？", "Discard this timer?"), Lang.T("目前的 ", "The current ") + Timer2.Hm(t.Elapsed(DateTime.Now)) + Lang.T(" 不會被記錄。", " won't be logged."), Lang.T("捨棄", "Discard"), 2, null) == null) return;
+        if (TakeOverFun(false)) return;
         t.Stop(DateTime.Now); Store.SaveState(t); Update(); RefreshRecords();
     }
     void StopAndSave()
     {
-        if (!t.Active) return;
+        if (!t.Active || TakeOverFun(true)) return;
         recs.Add(t.Stop(DateTime.Now)); Store.Save(recs); Store.SaveState(t); ReportRec(recs[recs.Count - 1]); Update();
         Notify(2500, Lang.T("已記錄 ", "Logged ") + Timer2.Hm(recs[recs.Count - 1].Seconds), Lang.T("在「更多」>「記錄」中查看。", "See More > Records."), ToolTipIcon.None);
         RefreshRecords();
     }
+    // ---- 提醒：Watch 每 5 秒一張 Snapshot → NudgeEngine → 這裡執行動作 ----
+    NudgeEngine Engine;
+    System.Windows.Forms.Timer watchTick = new System.Windows.Forms.Timer();
+    // Timer2 只有一個：娛樂段暫停工作時，把工作的計時器整個收到 held，娛樂段結束再放回（存 held.tsv，重開也接得上）
+    Timer2 held;
+    string flash; int flashUntil; // P2/P3 暫時文字
+
+    NudgeCfg MakeCfg()
+    {
+        var c = new NudgeCfg(); // shortcut: 先用預設值（工作程式空、娛樂只有 Facebook），設定頁在下一步
+        c.BestTask = delegate(string cat)
+        {
+            var d = Source.Today; if (d == null) return null;
+            string td = DateTime.Today.ToString("yyyy-MM-dd");
+            foreach (var k in d.Tasks) if (k.Cat == cat && k.Plan == td) return k;
+            return null;
+        };
+        return c;
+    }
+    TimerView View() { return new TimerView { Active = t.Active, Paused = t.Paused, TaskId = t.TaskId, Cat = t.Cat, Kind = t.Kind }; }
+    void SaveHeld() { Store.SaveState(held ?? new Timer2(), "held.tsv"); }
+
+    void Run(List<NAction> acts)
+    {
+        if (acts.Count == 0) return;
+        var now = DateTime.Now;
+        foreach (var a in acts)
+            switch (a.A)
+            {
+                case Act.Bubble: ShowBubble(a.Id, a.Arg); break;
+                case Act.PillText:
+                    var p = a.Arg.Split('|');
+                    flash = a.Id == "P3" ? (Lang.Zh ? p[0] + " 今天第 " + p[1] + " 次" : p[0] + ": " + Ordinal(int.Parse(p[1])) + " time today")
+                        : Lang.T("還在做「", "Still on \"") + TaskName(t.TaskId, t.Name) + Lang.T("」？", "\"?");
+                    flashUntil = Environment.TickCount + 10000; break;
+                case Act.PillClear: flash = null; break;
+                case Act.PauseWork: if (t.Active && t.Kind == "work") { t.Pause(now); held = t; t = new Timer2(); } break;
+                case Act.StartFun: if (!t.Active) t.Start(now, a.Arg, "", "", -1, "fun"); break;
+                case Act.EndFun: EndFun(a.At == DateTime.MinValue ? now : a.At, a.Arg == "work"); break;
+                case Act.ResumeWork: ResumeWork(a.Id, a.Arg, now); break;
+                case Act.TrimIdle: if (t.Active) t.Accum -= Math.Min(a.Sec, t.Elapsed(now)); break; // 等於在離開時暫停、現在繼續
+                case Act.StopAt: if (t.Active && t.Kind == "work") Finish(a.At); break;
+            }
+        Store.SaveState(t); SaveHeld(); Update(); RefreshRecords();
+    }
+    // 結束目前這段並存檔、寫回；結束時間之後的不算
+    void Finish(DateTime at)
+    {
+        var r = t.Stop(at); r.Seconds = Math.Max(0, r.Seconds);
+        recs.Add(r); Store.Save(recs); ReportRec(r);
+    }
+    // 娛樂段結束；改歸工作時掛到被暫停的任務上（沒有就用網站名）。被暫停的工作放回來，先維持暫停，要不要繼續由 ResumeWork 決定
+    void EndFun(DateTime at, bool work)
+    {
+        if (t.Active && t.Kind == "fun")
+        {
+            if (work)
+            {
+                t.Kind = "work";
+                if (held != null) { t.Name = held.Name; t.Cat = held.Cat; t.TaskId = held.TaskId; t.Step = held.Step; }
+            }
+            Finish(at);
+        }
+        if (held != null && !t.Active) { t = held; held = null; }
+    }
+    void ResumeWork(string id, string arg, DateTime now)
+    {
+        if (id == "") { if (t.Paused) t.Resume(now); return; }
+        if (t.Active) return;
+        if (id == "N1") { var k = FindTask(arg); if (k != null) t.Start(now, k.Title, k.Cat, k.Id, k.Step, "work"); }
+        else if (id == "N1b") t.Start(now, arg, arg, "", -1, "work");
+        else t.Start(now, arg); // N4b 網站名、N5 行程標題
+    }
+    static SrcTask FindTask(string id)
+    {
+        var d = Source.Today; if (d == null || id == "") return null;
+        foreach (var k in d.Tasks) if (k.Id == id) return k;
+        return null;
+    }
+    static string TaskName(string id, string fallback)
+    {
+        var k = FindTask(id); string n = k != null ? k.Title : fallback;
+        return string.IsNullOrEmpty(n) ? Lang.T("未命名", "Untitled") : n;
+    }
+    static string Ordinal(int n)
+    {
+        int h = n % 100, d = n % 10;
+        return n + (h >= 11 && h <= 13 ? "th" : d == 1 ? "st" : d == 2 ? "nd" : d == 3 ? "rd" : "th");
+    }
+    static string Min(string m) { return m + Lang.T(" 分鐘", " min"); }
+    // 氣泡文案（spec §4 文案表）：{標題, 左鈕, 右主鈕}；task＝N4 被暫停的任務名
+    public static string[] Copy(string id, string arg, string task)
+    {
+        var p = arg.Split('|');
+        switch (id)
+        {
+            case "N1": case "N1b": return new[] { Lang.T("開始計時「" + arg + "」？", "Start timing \"" + arg + "\"?"), Lang.T("現在不要", "Not Now"), Lang.T("開始", "Start") };
+            case "N2": return new[] { Lang.T("你離開了 ", "You were away for ") + Min(arg), Lang.T("移除這段", "Remove"), Lang.T("保留", "Keep") };
+            case "N3":
+                string at = Lang.Zh ? arg : DateTime.ParseExact(arg, "HH:mm", CultureInfo.InvariantCulture).ToString("h:mm tt", new CultureInfo("en-US"));
+                return new[] { Lang.T("你從 " + at + " 起離開", "You've been away since " + at), Lang.T("繼續計時", "Keep Going"), Lang.T("在 " + at + " 結束", "End at " + at) };
+            case "N4": case "N4b":
+                string title = Lang.T("已在 " + p[0] + " " + Min(p[1]), Min(p[1]) + " on " + p[0]);
+                return new[] { title, Lang.T("這是工作", "It's Work"), id == "N4" ? Lang.T("回到「" + task + "」", "Back to \"" + task + "\"") : Lang.T("結束", "Stop") };
+            default: return new[] { Lang.T("「" + arg + "」開始了", "\"" + arg + "\" is starting"), Lang.T("現在不要", "Not Now"), Lang.T("開始計時", "Start Timing") };
+        }
+    }
+    void ShowBubble(string id, string arg)
+    {
+        string task = "";
+        if (id == "N4") { var p = arg.Split('|'); task = TaskName(p.Length > 2 ? p[2] : "", held != null ? held.Name : ""); }
+        var c = Copy(id, arg, task);
+        Bubble.Show(pill, c[0], c[1], c[2], delegate(bool primary) { Run(Engine.Answer(id, primary)); });
+    }
+    // 使用者在娛樂段按 ⏸ ✓ ✕：引擎放掉記憶，娛樂段由這裡結束（✕ 不存），被暫停的工作放回來、維持暫停
+    bool TakeOverFun(bool save)
+    {
+        Engine.UserChanged();
+        if (!t.Active || t.Kind != "fun") return false;
+        if (save) Finish(DateTime.Now); else t.Stop(DateTime.Now);
+        if (held != null) { t = held; held = null; }
+        Store.SaveState(t); SaveHeld(); Update(); RefreshRecords();
+        return true;
+    }
+
     void ShowRecords()
     {
         if (recForm == null || recForm.IsDisposed) recForm = new RecordsForm(recs, delegate { Store.Save(recs); }, StartNamed, RunningRec);
@@ -1558,7 +1714,7 @@ class App : ApplicationContext
         return res;
     }
     // 記錄視窗的「再計一次」
-    void StartNamed(string name) { if (t.Active) return; t.Start(DateTime.Now, name); Store.SaveState(t); Update(); RefreshRecords(); }
+    void StartNamed(string name) { if (t.Active) return; Engine.UserChanged(); t.Start(DateTime.Now, name); Store.SaveState(t); Update(); RefreshRecords(); }
     Rec RunningRec() { if (!t.Active) return null; var now = DateTime.Now; return new Rec { Start = t.FirstStart, End = now, Seconds = t.Elapsed(now), Name = t.Name }; }
     void RefreshRecords() { if (recForm != null && !recForm.IsDisposed) recForm.Reload(); }
 
@@ -1629,7 +1785,23 @@ class App : ApplicationContext
         Settings.FontName = "Consolas"; Settings.Seconds = 1; Settings.Accent = 2; Settings.ApplyTheme(); p.Restyle();
         p.Preview(1, 0, Color.FromArgb(235, 235, 240), 0).Save(Path.Combine(dir, "p_mirror_font.png"));
         Settings.Mirror = false; p.Restyle(); p.Preview(1, 0, Color.FromArgb(235, 235, 240), 0).Save(Path.Combine(dir, "p_font.png"));
-        bool zhNow = Lang.Zh; Settings.Reset(); Lang.Zh = zhNow; // Reset 會把語言設回系統語言，--lang 要保留
+        bool zhNow = Lang.Zh; Settings.Reset(); Lang.Zh = zhNow; p.Restyle();
+        // 提醒氣泡（文案表每個 Id 一張）與膠囊安靜狀態 P1–P4
+        string task = Lang.T("讀第三章文獻", "Read chapter 3 sources");
+        foreach (var n in new[] { new[] { "N1", task }, new[] { "N1b", Lang.T("論文", "Thesis") }, new[] { "N2", "23" }, new[] { "N3", "15:12" }, new[] { "N4", "Facebook|5|1" }, new[] { "N4b", "Facebook|5|" }, new[] { "N5", Lang.T("電話面試", "Phone interview") } })
+        {
+            var c = Copy(n[0], n[1], task); using (var bb = new Bubble(c[0], c[1], c[2])) bb.Picture().Save(Path.Combine(dir, "b_" + n[0] + ".png"));
+        }
+        p.Buttons.Clear(); p.Seconds = 42 * 60; p.Label = "Facebook"; p.Muted = true;
+        p.Preview(0, 0, Color.FromArgb(235, 235, 240), -1).Save(Path.Combine(dir, "p_P1.png"));
+        btn("pause", "", 0); btn("reset", "", 0); btn("check", "", 0); btn("x", "", 2); p.Buttons.Add(new Pill.Btn { Text = Lang.T("這是工作", "It's Work"), Tip = "", Do = delegate { } }); btn("more", "", 0);
+        p.Preview(1, 0, Color.FromArgb(235, 235, 240), 4).Save(Path.Combine(dir, "p_P4.png"));
+        p.Preview(1, 1, Color.FromArgb(20, 20, 24), 4).Save(Path.Combine(dir, "p_P4_dark.png"));
+        Settings.Mirror = true; p.Restyle(); p.Preview(1, 0, Color.FromArgb(235, 235, 240), -1).Save(Path.Combine(dir, "p_P4_mirror.png")); Settings.Mirror = false; p.Restyle();
+        p.Buttons.Clear(); p.Seconds = 3725; p.Muted = false; p.Label = Lang.T("還在做「", "Still on \"") + task + Lang.T("」？", "\"?");
+        p.Preview(0, 0, Color.FromArgb(235, 235, 240), -1).Save(Path.Combine(dir, "p_P2.png"));
+        p.Label = Lang.Zh ? "Facebook 今天第 4 次" : "Facebook: " + Ordinal(4) + " time today";
+        p.Preview(0, 0, Color.FromArgb(235, 235, 240), -1).Save(Path.Combine(dir, "p_P3.png")); // Reset 會把語言設回系統語言，--lang 要保留
         var sf = new SettingsForm(delegate(string k) { }, delegate { return true; }, delegate(bool on) { });
         for (int i = 0; i < 4; i++) { sf.SelectTab(i); snap(sf, "r_settings_" + i + ".png"); }
         } catch (Exception ex) { File.WriteAllText(Path.Combine(dir, "err.txt"), ex.ToString()); }
@@ -1699,6 +1871,7 @@ class App : ApplicationContext
         Settings.Reset();
         Source.SelfTest(check);
         NudgeEngine.SelfTest(check);
+        check(Watch.QuietFor(3) && Watch.QuietFor(4) && !Watch.QuietFor(1) && !Watch.QuietFor(2) && !Watch.QuietFor(5) && !Watch.QuietFor(6) && !Watch.QuietFor(7), "watch quiet only D3D full screen and presentation");
         var gd = new SrcDay(); gd.Cats.Add("A"); gd.Cats.Add("B");
         gd.Tasks.Add(new SrcTask { Id = "1", Cat = "A", Plan = "2026-12-15" }); gd.Tasks.Add(new SrcTask { Id = "2", Cat = "A" });
         gd.Tasks.Add(new SrcTask { Id = "3", Cat = "B", Plan = "2026-12-16" }); gd.Tasks.Add(new SrcTask { Id = "4", Cat = "B", Plan = "2026-12-15" });

@@ -175,15 +175,26 @@ class NudgeEngine
         if (id == "N1" || id == "N1b") { if (primary) Add(Act.ResumeWork, id, n1Arg); }
         else if (id == "N2") { if (!primary) o.Add(new NAction { A = Act.TrimIdle, Id = id, Sec = pendSec }); }
         else if (id == "N3") { if (primary) o.Add(new NAction { A = Act.StopAt, Id = id, At = pendTime }); }
-        else if (id == "N4" || id == "N4b")
-        {
-            if (!fun) return o;
-            bool hadWork = funPaused; string s = funSite;
-            if (!primary) workSite = funSite; // 這是工作
-            EndFun(!primary, DateTime.MinValue);
-            if (!primary && !hadWork) Add(Act.ResumeWork, "N4b", s);
-        }
+        else if (id == "N4" || id == "N4b") FunAnswer(primary);
         else if (id == "N5") { if (primary) Add(Act.ResumeWork, id, n5Arg); }
+        return o;
+    }
+
+    void FunAnswer(bool primary)
+    {
+        if (!fun) return;
+        bool hadWork = funPaused; string s = funSite;
+        if (!primary) workSite = funSite; // 這是工作
+        EndFun(!primary, DateTime.MinValue);
+        if (!primary && !hadWork) Add(Act.ResumeWork, "N4b", s);
+    }
+
+    // P4：膠囊 hover 列的「這是工作」，跟 N4 左鈕一樣，不必等氣泡
+    public List<NAction> ItsWork()
+    {
+        o = new List<NAction>();
+        if (pend == "N4" || pend == "N4b") pend = null;
+        FunAnswer(false);
         return o;
     }
 
@@ -300,6 +311,9 @@ class NudgeEngine
         g = r.E.Answer("N4b", false);
         check(g.Count == 2 && g[0].A == Act.EndFun && g[0].Arg == "work" && g[1].A == Act.ResumeWork && g[1].Arg == "Facebook", "nudge its work");
         check(r.Run(60).Count == 0, "nudge its work suppresses title");
+        r = new Rig(Cfg()); r.T.Active = true; r.T.TaskId = "t1"; r.S.Browser = true; r.S.Title = "Facebook"; r.Step(5); r.T.Kind = "fun";
+        g = r.E.ItsWork();
+        check(g.Count == 2 && g[0].A == Act.EndFun && g[0].Arg == "work" && g[1].A == Act.ResumeWork && g[1].Id == "", "nudge P4 its work resumes paused task");
 
         // N1：A 的氣泡未答時 B 也滿 2 分，答 A 仍開 A 的任務
         var nc = Cfg(); nc.WorkApps["blender.exe"] = "c2";
