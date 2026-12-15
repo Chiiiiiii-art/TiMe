@@ -131,6 +131,8 @@ class Pill : Form
     [DllImport("user32.dll")] static extern int SetWindowCompositionAttribute(IntPtr h, ref WinCompData d);
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int v, int size);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
+    [DllImport("user32.dll")] static extern int SetWindowRgn(IntPtr h, IntPtr rgn, bool redraw);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateRectRgn(int l, int t, int r, int b);
     const int WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x8000000, WS_EX_TOPMOST = 0x8;
 
     // Kind: 0 一般、1 主要動作（藍色玻璃）、2 破壞性動作（hover 變紅）
@@ -162,13 +164,13 @@ class Pill : Form
     static readonly Color Ink = Color.FromArgb(29, 29, 31);
     void SampleLuma()
     {
-        int w = Width - 2 * M, h = Height - 2 * M; if (w < 8 || h < 8) return;
+        int w = pillW - 2 * M, h = Height - 2 * M; if (w < 8 || h < 8) return;
         try
         {
             // 膠囊不會被擷取，所以這裡拿到的就是它背後的畫面
             using (var b = new Bitmap(w, h, PixelFormat.Format32bppRgb))
             {
-                using (var g = Graphics.FromImage(b)) g.CopyFromScreen(Left + M, Top + M, 0, 0, b.Size);
+                using (var g = Graphics.FromImage(b)) g.CopyFromScreen(Left + pillX + M, Top + M, 0, 0, b.Size);
                 var d = b.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
                 var px = new int[d.Stride / 4 * h]; Marshal.Copy(d.Scan0, px, 0, px.Length); b.UnlockBits(d);
                 double sum = 0; int n = 0;
@@ -187,6 +189,10 @@ class Pill : Form
     Point downAt; bool dragging, down;
     ToolTip tip = new ToolTip();
 
+    // 玻璃模式：視窗永遠是「完全展開」的大小，膠囊是裡面的一塊（pillX, pillW）。展開／收合只動這一塊，
+    // 視窗本身不移動、不改大小，所以向左展開時玻璃不會因為視窗位置先變、內容晚一拍而一格一格抖
+    int pillX, pillW, rgnX = -1, rgnW = -1;
+    public Rectangle PillBounds { get { return new Rectangle(Left + pillX, Top, pillW, Height); } }
     float zoom = 1f;
     public float Zoom { get { return zoom; } }
     Font TimeFont, IconFont;
@@ -259,8 +265,8 @@ class Pill : Form
         if (p != lastPointer && hover) force = true; // 高光跟著游標
         lastPointer = p;
         var s = shapeDefault;
-        float sw = Width - 2 * M, sh = Height - 2 * M;
-        s.X = Width / 2f; s.Y = Height / 2f; s.HalfWidth = sw / 2; s.HalfHeight = sh / 2; s.Radius = sh / 2;
+        float sw = pillW - 2 * M, sh = Height - 2 * M;
+        s.X = pillX + pillW / 2f; s.Y = Height / 2f; s.HalfWidth = sw / 2; s.HalfHeight = sh / 2; s.Radius = sh / 2;
         s.Polarity = -1f + 2f * dark; // -1 淺色玻璃配深色字，+1 深色玻璃配白字
         s.Dispersion = ShapeDispersion;
         s.Press = hover ? 0.6f : 0f;
@@ -358,15 +364,23 @@ class Pill : Form
         int wc = WidthFor(false, 0, CollapsedText), we = WidthFor(true, Buttons.Count, full);
         int w = wc + (int)Math.Round((we - wc) * reveal); // reveal 可略超過 1：回彈
         // 向右展開：按鈕貼著左緣排；向左展開（左右相反）：貼著右緣、往左排
+        int ww = glass != null ? Math.Max(we + S(20), w) : w; // 玻璃模式：視窗固定在展開寬度（多留一點給彈簧回彈）
+        pillW = w; pillX = Settings.Mirror ? ww - w : 0;
         int edge = M + Lead + TimeWidth(full) + S(6);
         for (int i = 0; i < Buttons.Count; i++)
         {
-            int x = Settings.Mirror ? w - edge - (i + 1) * bw + S(1) : edge + i * bw;
+            int x = Settings.Mirror ? pillX + w - edge - (i + 1) * bw + S(1) : edge + i * bw;
             Buttons[i].R = new Rectangle(x, M + S(4), bw - S(2), S(36) - S(8));
         }
         overDirty = true;
-        if (w != Width || h != Height) SetBounds(Settings.Mirror ? Right - w : Left, Top, w, h);
-        Invalidate();
+        bool moved = ww != Width || h != Height;
+        if (moved) SetBounds(Settings.Mirror ? Right - ww : Left, Top, ww, h);
+        if (glass != null && IsHandleCreated)
+        {
+            // 視窗只收到膠囊那一塊：透明的部分不擋住底下的視窗
+            if (moved || pillX != rgnX || pillW != rgnW) { SetWindowRgn(Handle, CreateRectRgn(pillX, 0, pillX + pillW, Height), false); rgnX = pillX; rgnW = pillW; RenderGlass(true); }
+        }
+        if (glass == null) Invalidate(); // 玻璃模式由 RenderGlass 負責畫，不必再排一次重繪
     }
 
     static GraphicsPath RoundRect(RectangleF r, float rad)
@@ -383,9 +397,9 @@ class Pill : Form
     {
         if ((ModifierKeys & Keys.Control) == 0) return;
         // 以游標為中心縮放：游標下的點留在游標下，滾輪才不會掉到底下的網頁去
-        var c = Cursor.Position; int oldL = Left, oldT = Top, oldW = Width, oldH = Height;
+        var c = Cursor.Position; int oldL = Left + pillX, oldT = Top, oldW = pillW, oldH = Height;
         SetZoom(Zoom + (e.Delta > 0 ? 0.1f : -0.1f));
-        Location = new Point(AnchorAt(c.X, oldL, oldW, Width), AnchorAt(c.Y, oldT, oldH, Height));
+        Location = new Point(AnchorAt(c.X, oldL, oldW, pillW) - pillX, AnchorAt(c.Y, oldT, oldH, Height));
         KeepOnScreen();
         if (OnZoomed != null) OnZoomed();
     }
@@ -412,15 +426,15 @@ class Pill : Form
         Color ink = Theme.Mix(Ink, Color.White, dark);
         int alpha = 215 + (int)(40 * r);
         // 內容裁在膠囊內：收合時一起被「吸」回去，不會一顆顆消失
-        using (var clip = Theme.RoundRect(new RectangleF(M, M, Width - 2 * M, Height - 2 * M), (Height - 2 * M) / 2f)) g.SetClip(clip);
+        using (var clip = Theme.RoundRect(new RectangleF(pillX + M, M, pillW - 2 * M, Height - 2 * M), (Height - 2 * M) / 2f)) g.SetClip(clip);
         bool mir = Settings.Mirror;
-        if (Settings.ShowDot) using (var br = new SolidBrush(Color.FromArgb(alpha, Dot))) g.FillEllipse(br, mir ? Width - M - S(20) : M + S(12), Height / 2 - S(4), S(8), S(8));
+        if (Settings.ShowDot) using (var br = new SolidBrush(Color.FromArgb(alpha, Dot))) g.FillEllipse(br, mir ? pillX + pillW - M - S(20) : M + S(12), Height / 2 - S(4), S(8), S(8));
         var sf = (StringFormat)StringFormat.GenericTypographic.Clone();
         sf.LineAlignment = StringAlignment.Center; sf.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces;
         float hw = g.MeasureString(Hm, TimeFont, PointF.Empty, sf).Width, secW = g.MeasureString(":00", TimeFont, PointF.Empty, sf).Width;
         float secA = Settings.Seconds == 1 ? 1f : Settings.Seconds == 2 ? 0f : r; // 秒數：一律／隱藏／跟著展開淡入
         // 向左展開時整段時間靠右對齊，秒數長出來時分跟著往左讓
-        float tx = mir ? Width - M - Lead - S(1) - hw - secW * secA : M + Lead + S(1);
+        float tx = mir ? pillX + pillW - M - Lead - S(1) - hw - secW * secA : M + Lead + S(1);
         using (var br = new SolidBrush(Color.FromArgb(alpha, ink))) g.DrawString(Hm, TimeFont, br, new RectangleF(tx, 0, S(300), Height), sf);
         if (secA > 0)
             using (var br = new SolidBrush(Color.FromArgb((int)(alpha * secA), ink)))
@@ -1276,7 +1290,7 @@ class App : ApplicationContext
 
     void CheckHover()
     {
-        bool inside = Settings.AlwaysOpen || pill.Bounds.Contains(Cursor.Position) || Environment.TickCount < revealUntil || menu.Visible; // 選單開著時別收合
+        bool inside = Settings.AlwaysOpen || pill.PillBounds.Contains(Cursor.Position) || Environment.TickCount < revealUntil || menu.Visible; // 選單開著時別收合
         if (inside != pill.Hover) SetHover(inside);
     }
     void SetHover(bool h)
