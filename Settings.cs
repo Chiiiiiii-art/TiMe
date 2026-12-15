@@ -13,6 +13,7 @@ static class Settings
 {
     // 外觀
     public static string FontName = "";            // "" = 預設字體
+    public static string SourceUrl = "", SourceToken = ""; // 任務來源（空 = 未啟用）
     public static bool Bold = true, ShowDot = true;
     public static int TextMode;                    // 0 自動（依背景明暗）、1 深色、2 淺色
     public static float Tint = Pill.GlassTint;     // 玻璃濃度
@@ -57,7 +58,7 @@ static class Settings
             Action<string, string> w = delegate(string k, string v) { sb.Append(k).Append('=').Append(v.Replace("\r", "").Replace("\n", "")).Append('\n'); };
             w("font", FontName); w("bold", B(Bold)); w("dot", B(ShowDot)); w("text", TextMode.ToString()); w("tint", F(Tint)); w("accent", Accent.ToString()); w("zoom", F(Zoom));
             w("mirror", B(Mirror)); w("seconds", Seconds.ToString()); w("alwaysopen", B(AlwaysOpen)); w("dblclick", DoubleClick.ToString()); w("locked", B(Locked)); w("ontop", B(OnTop));
-            w("language", Language.ToString()); w("notify", B(Notify)); w("autoupdate", B(AutoUpdate));
+            w("sourceurl", SourceUrl); w("sourcetoken", SourceToken); w("language", Language.ToString()); w("notify", B(Notify)); w("autoupdate", B(AutoUpdate));
             if (HasPos) { w("x", X.ToString()); w("y", Y.ToString()); }
             File.WriteAllText(FilePath, sb.ToString(), new UTF8Encoding(false));
         }
@@ -85,7 +86,7 @@ static class Settings
             Func<string, int, int> gi = delegate(string k, int def) { int v; return int.TryParse(s(k, null), out v) ? v : def; };
             Func<string, float, float> gf = delegate(string k, float def) { float v; return float.TryParse(s(k, null), NumberStyles.Float, CultureInfo.InvariantCulture, out v) ? v : def; };
             Func<string, bool, bool> gb = delegate(string k, bool def) { string v = s(k, null); return v == null ? def : v == "1"; };
-            FontName = s("font", ""); Bold = gb("bold", Bold); ShowDot = gb("dot", ShowDot);
+            SourceUrl = s("sourceurl", "").Trim(); SourceToken = s("sourcetoken", "").Trim(); FontName = s("font", ""); Bold = gb("bold", Bold); ShowDot = gb("dot", ShowDot);
             TextMode = Clamp(gi("text", 0), 0, 2); Tint = ClampF(gf("tint", Tint), 0f, 0.6f); Accent = Clamp(gi("accent", 0), 0, Accents.Length - 1); Zoom = ClampF(gf("zoom", 1f), 0.6f, 3f);
             Mirror = gb("mirror", false); Seconds = Clamp(gi("seconds", 0), 0, 2); AlwaysOpen = gb("alwaysopen", false); DoubleClick = Clamp(gi("dblclick", 0), 0, 2);
             Locked = gb("locked", false); OnTop = gb("ontop", true);

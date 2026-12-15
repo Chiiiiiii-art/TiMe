@@ -1586,6 +1586,7 @@ class App : ApplicationContext
         check(good, "layout mirrored");
         int rr = lp.Right; lp.Preview(0, 0, Color.White, -1); check(lp.Right == rr, "mirror keeps right edge when collapsing");
         Settings.Reset();
+        Source.SelfTest(check);
         Directory.Delete(Store.Dir, true);
         Console.WriteLine(fail == 0 ? "SELFTEST OK" : "SELFTEST FAILED " + fail);
         return fail == 0 ? 0 : 1;
