@@ -27,12 +27,15 @@ class Rec
     public DateTime Start, End;
     public long Seconds; // 實際計時秒數 (扣除暫停)
     public string Name = "";
+    public string Cat = "", TaskId = "", Kind = "work"; // Kind: work | fun
+    public int Step = -1; // -1 = 無
 
     const string Fmt = "yyyy-MM-dd HH:mm:ss";
+    public static string Clean(string s) { return (s ?? "").Replace("\t", " ").Replace("\r", " ").Replace("\n", " "); }
     public string ToLine()
     {
         return Start.ToString(Fmt, CultureInfo.InvariantCulture) + "\t" + End.ToString(Fmt, CultureInfo.InvariantCulture)
-            + "\t" + Seconds + "\t" + Name.Replace("\t", " ").Replace("\r", " ").Replace("\n", " ");
+            + "\t" + Seconds + "\t" + Clean(Name) + "\t" + Clean(Cat) + "\t" + Clean(TaskId) + "\t" + Step + "\t" + Clean(Kind);
     }
     public static Rec Parse(string line)
     {
@@ -43,6 +46,10 @@ class Rec
         if (!DateTime.TryParseExact(p[1], Fmt, CultureInfo.InvariantCulture, DateTimeStyles.None, out r.End)) return null;
         if (!long.TryParse(p[2], out r.Seconds)) return null;
         r.Name = p.Length > 3 ? p[3] : "";
+        r.Cat = p.Length > 4 ? p[4] : "";
+        r.TaskId = p.Length > 5 ? p[5] : "";
+        if (p.Length <= 6 || !int.TryParse(p[6], out r.Step)) r.Step = -1;
+        r.Kind = p.Length > 7 && p[7] != "" ? p[7] : "work";
         return r;
     }
     public static DateTime ParseTime(string s) { return DateTime.ParseExact(s, Fmt, CultureInfo.InvariantCulture); }
@@ -72,13 +79,14 @@ static class Store
         File.WriteAllLines(tmp, lines, Encoding.UTF8);
         if (File.Exists(LogPath)) File.Replace(tmp, LogPath, null); else File.Move(tmp, LogPath);
     }
-    // 執行中狀態: 首次開始時間 \t 已累積秒數 \t 本段開始(空=暫停中) \t 名稱
+    // 執行中狀態: 首次開始時間 \t 已累積秒數 \t 本段開始(空=暫停中) \t 名稱 \t 類別 \t 任務 \t 步驟 \t 種類
     public static void SaveState(Timer2 t)
     {
         Directory.CreateDirectory(Dir);
         if (!t.Active) { if (File.Exists(StatePath)) File.Delete(StatePath); return; }
         File.WriteAllText(StatePath, Rec.FmtTime(t.FirstStart) + "\t" + t.Accum + "\t"
-            + (t.SegStart.HasValue ? Rec.FmtTime(t.SegStart.Value) : "") + "\t" + t.Name, Encoding.UTF8);
+            + (t.SegStart.HasValue ? Rec.FmtTime(t.SegStart.Value) : "") + "\t" + Rec.Clean(t.Name)
+            + "\t" + Rec.Clean(t.Cat) + "\t" + Rec.Clean(t.TaskId) + "\t" + t.Step + "\t" + Rec.Clean(t.Kind), Encoding.UTF8);
     }
     public static void LoadState(Timer2 t)
     {
@@ -90,6 +98,10 @@ static class Store
             t.Accum = long.Parse(p[1]);
             t.SegStart = p[2] == "" ? (DateTime?)null : Rec.ParseTime(p[2]);
             t.Name = p.Length > 3 ? p[3] : "";
+            t.Cat = p.Length > 4 ? p[4] : "";
+            t.TaskId = p.Length > 5 ? p[5] : "";
+            if (p.Length <= 6 || !int.TryParse(p[6], out t.Step)) t.Step = -1;
+            t.Kind = p.Length > 7 && p[7] != "" ? p[7] : "work";
             t.Active = true;
         }
         catch { } // 狀態檔壞掉就當沒在計時
@@ -102,7 +114,8 @@ class Timer2
     public DateTime FirstStart;
     public long Accum;
     public DateTime? SegStart;
-    public string Name = "";
+    public string Name = "", Cat = "", TaskId = "", Kind = "work";
+    public int Step = -1;
     public bool Paused { get { return Active && !SegStart.HasValue; } }
 
     public long Elapsed(DateTime now)
@@ -110,14 +123,19 @@ class Timer2
         if (!Active) return 0;
         return Accum + (SegStart.HasValue ? (long)(now - SegStart.Value).TotalSeconds : 0);
     }
-    public void Start(DateTime now, string name) { Active = true; FirstStart = now; Accum = 0; SegStart = now; Name = name ?? ""; }
+    public void Start(DateTime now, string name) { Start(now, name, "", "", -1, "work"); }
+    public void Start(DateTime now, string name, string cat, string taskId, int step, string kind)
+    {
+        Active = true; FirstStart = now; Accum = 0; SegStart = now; Name = name ?? "";
+        Cat = cat ?? ""; TaskId = taskId ?? ""; Step = step; Kind = string.IsNullOrEmpty(kind) ? "work" : kind;
+    }
     public void Reset(DateTime now) { FirstStart = now; Accum = 0; if (SegStart.HasValue) SegStart = now; }
     public void Pause(DateTime now) { if (SegStart.HasValue) { Accum = Elapsed(now); SegStart = null; } }
     public void Resume(DateTime now) { if (Active && !SegStart.HasValue) SegStart = now; }
     public Rec Stop(DateTime now)
     {
-        var r = new Rec { Start = FirstStart, End = now, Seconds = Elapsed(now), Name = Name };
-        Active = false; SegStart = null; Accum = 0; Name = "";
+        var r = new Rec { Start = FirstStart, End = now, Seconds = Elapsed(now), Name = Name, Cat = Cat, TaskId = TaskId, Step = Step, Kind = Kind };
+        Active = false; SegStart = null; Accum = 0; Name = ""; Cat = ""; TaskId = ""; Step = -1; Kind = "work";
         return r;
     }
     public static string Hm(long s) { return (s / 3600) + ":" + (s / 60 % 60).ToString("00"); }
@@ -1523,6 +1541,11 @@ class App : ApplicationContext
         var back = Rec.Parse(new Rec { Start = t0, End = t0.AddHours(1), Seconds = 3600, Name = "a\tb" }.ToLine());
         check(back != null && back.Seconds == 3600 && back.Name == "a b" && back.End == t0.AddHours(1), "roundtrip");
         check(Rec.Parse("garbage") == null, "bad line");
+        var rc = new Rec { Start = t0, End = t0.AddHours(1), Seconds = 3600, Name = "讀", Cat = "c1", TaskId = "abc", Step = 2, Kind = "fun" };
+        var rb = Rec.Parse(rc.ToLine()); check(rb.Cat == "c1" && rb.TaskId == "abc" && rb.Step == 2 && rb.Kind == "fun", "rec new cols");
+        var ro = Rec.Parse("2026-01-01 10:00:00\t2026-01-01 11:00:00\t3600\told"); check(ro.Kind == "work" && ro.Step == -1 && ro.TaskId == "" && ro.Cat == "", "rec old line");
+        var tb = new Timer2(); tb.Start(t0, "n", "c1", "abc", 1, "work"); var rr2 = tb.Stop(t0.AddMinutes(5)); check(rr2.TaskId == "abc" && rr2.Step == 1 && rr2.Cat == "c1" && rr2.Kind == "work", "timer carries task");
+        var rt = Rec.Parse(new Rec { Start = t0, End = t0, Name = "n", Cat = "a\tb", TaskId = "i\nd" }.ToLine()); check(rt != null && rt.Cat == "a b" && rt.TaskId == "i d", "rec sanitize new cols");
         // 游標在 x=1150，膠囊 1000~1200 縮成 100 寬：游標應仍在新範圍內、相對位置相同
         int nl = Pill.AnchorAt(1150, 1000, 200, 100); check(nl == 1075 && nl <= 1150 && 1150 < nl + 100, "anchor shrink");
         nl = Pill.AnchorAt(1001, 1000, 200, 400); check(nl == 999, "anchor grow");
@@ -1537,6 +1560,12 @@ class App : ApplicationContext
         var tmS = new Timer2(); tmS.Start(t0, "x"); tmS.Pause(t0.AddMinutes(10)); Store.SaveState(tmS);
         var tmL = new Timer2(); Store.LoadState(tmL);
         check(tmL.Active && tmL.Paused && tmL.Elapsed(t0.AddDays(1)) == 600 && tmL.Name == "x", "state roundtrip");
+        var tmT = new Timer2(); tmT.Start(t0, "y", "c1", "abc", 3, "fun"); Store.SaveState(tmT);
+        var tmU = new Timer2(); Store.LoadState(tmU);
+        check(tmU.Active && tmU.Name == "y" && tmU.Cat == "c1" && tmU.TaskId == "abc" && tmU.Step == 3 && tmU.Kind == "fun", "state roundtrip task");
+        File.WriteAllText(Path.Combine(Store.Dir, "state.tsv"), Rec.FmtTime(t0) + "\t60\t\told", Encoding.UTF8);
+        var tmO = new Timer2(); Store.LoadState(tmO);
+        check(tmO.Active && tmO.Name == "old" && tmO.Cat == "" && tmO.TaskId == "" && tmO.Step == -1 && tmO.Kind == "work", "state old 4-field");
         // 設定：存取、舊版 pos.txt 搬家、值被改壞時退回預設
         Settings.Reset(); Settings.FontName = "Consolas"; Settings.Mirror = true; Settings.Tint = 0.3f; Settings.Seconds = 2; Settings.X = 640; Settings.Y = 30; Settings.HasPos = true; Settings.Save();
         Settings.Reset(); Settings.HasPos = false; Settings.Load();
