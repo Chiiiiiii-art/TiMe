@@ -770,14 +770,16 @@ static class Ask
         {
             // 任務清單放在輸入框上方，太長就捲動
             var list = new Panel { Left = P, Top = y, Width = W - 2 * P, BackColor = f.BackColor, AutoScroll = true };
-            int ly = 0, rw = W - 2 * P - 30; // 預留捲軸寬度
+            int ly = 0, total = 0;
+            foreach (var g in groups) total += g.Value.Count == 0 ? 24 : (g.Key != "" ? 22 : 0) + 36 * g.Value.Count;
+            int rw = W - 2 * P - (total > 210 ? 30 : 0); // 只有會捲動時才預留捲軸寬度
             foreach (var g in groups)
             {
                 if (g.Value.Count == 0) { list.Controls.Add(new Label { Text = g.Key, Font = Theme.UI(9f), ForeColor = Theme.Tertiary, BackColor = Color.Transparent, UseMnemonic = false, Left = 0, Top = ly, Width = rw, Height = 22 }); ly += 24; continue; }
                 if (g.Key != "") { list.Controls.Add(new CatLabel(g.Key, Pill.CatColor(g.Key)) { Left = 0, Top = ly, Width = rw, Height = 20 }); ly += 22; }
                 foreach (var tk in g.Value)
                 {
-                    var task = tk; var row = new TaskRow(task.Title) { Left = 0, Top = ly, Width = rw, Height = 36 };
+                    var task = tk; var row = new TaskRow(task.Title) { Left = 0, Top = ly, Width = rw, Height = 34 };
                     row.Click += delegate { Picked = task; if (bxg != null) bxg.Text = task.Title; f.DialogResult = DialogResult.OK; };
                     list.Controls.Add(row); ly += 36;
                 }
@@ -833,10 +835,10 @@ class TaskRow : Control
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics; g.Clear(Parent != null ? Parent.BackColor : Theme.Bg); g.SmoothingMode = SmoothingMode.AntiAlias; float d = Pill.Dpi;
-        var r = new RectangleF(1, 2, Width - 3, Height - 4); // 平常就是白底外框的圓角列，和輸入框同寬同對齊
-        Theme.Fill(g, r, 8 * d, over ? Theme.Control : Color.White);
-        using (var p = Theme.RoundRect(r, 8 * d)) using (var pen = new Pen(Theme.Line)) g.DrawPath(pen, p);
-        using (var f = Theme.UI(10.5f)) TextRenderer.DrawText(g, text, f, new Rectangle((int)(11 * d), 0, Width - (int)(22 * d), Height), Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+        // 無外框、淡色底、開頭一個強調色的 ▶：和白底外框的輸入框不一樣，看得出按下去就開始
+        Theme.Fill(g, new RectangleF(0, 1, Width, Height - 2), 8 * d, Theme.Mix(Theme.Accent, Color.White, over ? 0.80f : 0.90f));
+        Pill.DrawIcon(g, "play", 18 * d, Height / 2f, 11 * d, Theme.Accent);
+        using (var f = Theme.UI(10.5f)) TextRenderer.DrawText(g, text, f, new Rectangle((int)(34 * d), 0, Width - (int)(42 * d), Height), Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
     }
 }
 
