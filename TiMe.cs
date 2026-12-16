@@ -1,4 +1,4 @@
-// TiMe: 永遠置頂、點擊穿透的正計時器 + 工時記錄。
+﻿// TiMe: 永遠置頂、點擊穿透的正計時器 + 工時記錄。
 // 編譯: build.ps1 (使用 Windows 內建 .NET Framework csc，C# 5 語法)
 using System;
 using System.Collections.Generic;
@@ -864,7 +864,7 @@ class TaskRow : Control
     }
 }
 
-// 編輯或加入一筆記錄
+// 編輯或加入一筆記錄：Apple 式分組卡片。名稱、任務一組；日期、開始、結束一組，值放在右側灰色膠囊裡
 static class EditRec
 {
     public static bool Show(Rec r, bool isNew, List<string> names)
@@ -872,31 +872,90 @@ static class EditRec
         Func<bool> commit;
         using (var f = Build(r, isNew, names, out commit)) return f.ShowDialog() == DialogResult.OK && commit();
     }
-    static DateTimePicker Picker(string fmt, bool updown, int x, int y, int w)
+    // 白底圓角卡片，列之間畫內縮細線
+    class Card : Panel
     {
-        return new DateTimePicker { Format = DateTimePickerFormat.Custom, CustomFormat = fmt, ShowUpDown = updown, Left = x, Top = y, Width = w, Font = Theme.UI(11f), CalendarMonthBackground = Color.White };
+        public List<int> Seps = new List<int>();
+        public Card() { DoubleBuffered = true; BackColor = Theme.Bg; }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; float d = Pill.Dpi;
+            Theme.Fill(g, new RectangleF(0, 0, Width - 1, Height - 1), 10 * d, Color.White);
+            using (var p = new Pen(Theme.Line)) foreach (int y in Seps) g.DrawLine(p, 16 * d, y * d, Width, y * d);
+        }
+    }
+    static Label RowLabel(string text, int y)
+    {
+        return new Label { Text = text, Left = 16, Top = y + 1, Width = 110, Height = 42, Font = Theme.UI(10.5f), ForeColor = Theme.Text, BackColor = Color.White, TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false };
     }
     public static Form Build(Rec r, bool isNew, List<string> names, out Func<bool> commit)
     {
-        const int W = 380, P = 24;
-        var f = new Sheet();
-        f.Add(isNew ? Lang.T("加入記錄", "Add Entry") : Lang.T("編輯記錄", "Edit Entry"), 13f, FontStyle.Bold, Theme.Text, P, 22, W - 2 * P, 28);
-        int y = 62;
-        f.Add(Lang.T("名稱", "Name"), 9f, FontStyle.Regular, Theme.Secondary, P, y, 200, 18);
-        var fld = new RoundField { Left = P, Top = y + 20, Width = W - 2 * P, Height = 36, Font = Theme.UI(11f), Placeholder = Lang.T("未命名", "Untitled") };
-        fld.Box.Text = r.Name;
-        fld.Box.AutoCompleteMode = AutoCompleteMode.SuggestAppend; fld.Box.AutoCompleteSource = AutoCompleteSource.CustomSource;
-        fld.Box.AutoCompleteCustomSource.AddRange(names.ToArray());
-        f.Controls.Add(fld); y += 68;
-        int dw = 136, cw = (W - 2 * P - 20 - dw) / 2; // 日期欄寬一點
-        f.Add(Lang.T("日期", "Date"), 9f, FontStyle.Regular, Theme.Secondary, P, y, dw, 18);
-        f.Add(Lang.T("開始", "Start"), 9f, FontStyle.Regular, Theme.Secondary, P + dw + 10, y, cw, 18);
-        f.Add(Lang.T("結束", "End"), 9f, FontStyle.Regular, Theme.Secondary, P + dw + cw + 20, y, cw, 18);
-        var day = Picker("yyyy/MM/dd", false, P, y + 20, dw); day.Value = r.Start.Date;
-        var s = Picker("HH:mm", true, P + dw + 10, y + 20, cw); s.Value = r.Start;
-        var e = Picker("HH:mm", true, P + dw + cw + 20, y + 20, cw); e.Value = r.End;
-        f.Controls.Add(day); f.Controls.Add(s); f.Controls.Add(e); y += 64;
-        var len = f.Add("", 10f, FontStyle.Regular, Theme.Secondary, P, y, W - 2 * P, 22);
+        const int W = 380, P = 20, RH = 44;
+        var f = new Sheet(); f.BackColor = Theme.Bg;
+        f.Add(isNew ? Lang.T("加入記錄", "Add Entry") : Lang.T("編輯記錄", "Edit Entry"), 13f, FontStyle.Bold, Theme.Text, P, 20, W - 2 * P, 28);
+        int y = 60, cw = W - 2 * P;
+
+        // 第一組：名稱、任務
+        var tasks = new List<SrcTask>();
+        if (Source.Today != null) foreach (var g in Ask.Groups(Source.Today, r.Start.ToString("yyyy-MM-dd"))) tasks.AddRange(g.Value);
+        bool hasTask = tasks.Count > 0 || r.TaskId != "";
+        var c1 = new Card { Left = P, Top = y, Width = cw, Height = hasTask ? 2 * RH : RH };
+        var name = new TextBox { BorderStyle = BorderStyle.None, BackColor = Color.White, ForeColor = Theme.Text, Font = Theme.UI(10.5f), Left = 16, Width = cw - 32, Text = r.Name };
+        name.Top = (RH - name.PreferredHeight) / 2;
+        name.AutoCompleteMode = AutoCompleteMode.SuggestAppend; name.AutoCompleteSource = AutoCompleteSource.CustomSource;
+        name.AutoCompleteCustomSource.AddRange(names.ToArray());
+        name.HandleCreated += delegate { RoundFieldCue(name, Lang.T("名稱", "Name")); };
+        c1.Controls.Add(name);
+        var right = new List<Chip>(); Action<Chip> place = delegate(Chip c) { c.Fit(); c.Left = c.Parent.Width - (int)(12 * Pill.Dpi) - c.Width; };
+        string tid = r.TaskId, tcat = r.Cat; int tstep = r.Step;
+        if (hasTask)
+        {
+            c1.Seps.Add(RH);
+            c1.Controls.Add(RowLabel(Lang.T("任務", "Task"), RH));
+            string cur = tid == "" ? Lang.T("無", "None") : r.Name;
+            foreach (var t in tasks) if (t.Id == tid && t.Step == tstep) cur = t.Title;
+            var chip = new Chip { Text = cur, Dot = tid == "" ? Color.Empty : Pill.CatColor(tcat), Menu = true, Top = RH + 7, Height = 30 };
+            chip.MaxW = cw - 130; right.Add(chip);
+            chip.Click += delegate
+            {
+                var m = new ContextMenuStrip { ShowImageMargin = false, ShowCheckMargin = true };
+                var none = new ToolStripMenuItem(Lang.T("無", "None")) { Checked = tid == "" };
+                none.Click += delegate { if (name.Text == chip.Text) name.Text = ""; tid = ""; tcat = ""; tstep = -1; chip.Text = Lang.T("無", "None"); chip.Dot = Color.Empty; place(chip); };
+                m.Items.Add(none);
+                foreach (var g in Ask.Groups(Source.Today, r.Start.ToString("yyyy-MM-dd")))
+                {
+                    if (g.Value.Count == 0) continue;
+                    m.Items.Add(new ToolStripSeparator()); m.Items.Add(new ToolStripMenuItem(g.Key) { Enabled = false });
+                    foreach (var tk in g.Value)
+                    {
+                        var t = tk; var it = new ToolStripMenuItem(t.Title) { Checked = t.Id == tid && t.Step == tstep };
+                        it.Click += delegate
+                        {
+                            if (name.Text.Trim() == "" || name.Text == chip.Text) name.Text = t.Title;
+                            tid = t.Id; tcat = t.Cat; tstep = t.Step; chip.Text = t.Title; chip.Dot = Pill.CatColor(t.Cat); place(chip);
+                        };
+                        m.Items.Add(it);
+                    }
+                }
+                MenuLook.Style(m); m.Closed += delegate { m.BeginInvoke(new Action(m.Dispose)); };
+                m.Show(chip, new Point(0, chip.Height + 4));
+            };
+            c1.Controls.Add(chip);
+        }
+        f.Controls.Add(c1); y += c1.Height + 20;
+
+        // 第二組：日期、開始、結束
+        var c2 = new Card { Left = P, Top = y, Width = cw, Height = 3 * RH }; c2.Seps.Add(RH); c2.Seps.Add(2 * RH);
+        c2.Controls.Add(RowLabel(Lang.T("日期", "Date"), 0));
+        c2.Controls.Add(RowLabel(Lang.T("開始", "Starts"), RH));
+        c2.Controls.Add(RowLabel(Lang.T("結束", "Ends"), 2 * RH));
+        var day = new Chip { Kind = 1, Value = r.Start.Date, Top = 7, Height = 30 };
+        var s = new Chip { Kind = 2, Value = r.Start, Top = RH + 7, Height = 30 };
+        var e = new Chip { Kind = 2, Value = r.End, Top = 2 * RH + 7, Height = 30 };
+        foreach (var c in new[] { day, s, e }) { right.Add(c); c2.Controls.Add(c); }
+        f.Controls.Add(c2); y += c2.Height + 10;
+
+        var len = f.Add("", 9.5f, FontStyle.Regular, Theme.Secondary, P + 16, y, cw - 16, 20);
         bool changed = isNew;
         Func<DateTime> st = delegate { return day.Value.Date + new TimeSpan(s.Value.Hour, s.Value.Minute, 0); };
         Func<DateTime> en = delegate { var t = day.Value.Date + new TimeSpan(e.Value.Hour, e.Value.Minute, 0); return t <= st() ? t.AddDays(1) : t; }; // 跨午夜
@@ -905,19 +964,115 @@ static class EditRec
             long sec = changed ? (long)(en() - st()).TotalSeconds : r.Seconds;
             len.Text = Lang.T("總計 ", "Total ") + Timer2.Hm(sec) + (!changed && r.Seconds < (long)(r.End - r.Start).TotalSeconds - 59 ? Lang.T("・不含暫停時間", " · excludes pauses") : "") + (en().Date != st().Date ? Lang.T("・結束於隔天", " · ends next day") : "");
         };
-        EventHandler ch = delegate { changed = true; upd(); };
-        day.ValueChanged += ch; s.ValueChanged += ch; e.ValueChanged += ch;
-        upd(); y += 34;
+        EventHandler ch = delegate { changed = true; upd(); place(day); };
+        day.Changed += ch; s.Changed += ch; e.Changed += ch;
+        upd(); y += 36;
         f.Buttons(isNew ? Lang.T("加入", "Add") : Lang.T("儲存", "Save"), 1, y, W, P);
-        f.Shown += delegate { f.Activate(); fld.Box.Focus(); };
-        Theme.Fit(f);
+        f.Shown += delegate { f.Activate(); name.Focus(); };
+        Theme.Fit(f); foreach (var c in right) place(c);
         commit = delegate
         {
-            r.Name = fld.Box.Text.Trim().Replace("\t", " ");
+            r.Name = name.Text.Trim().Replace("\t", " ");
+            r.TaskId = tid; r.Cat = tcat; r.Step = tstep;
             if (changed) { r.Start = st(); r.End = en(); r.Seconds = (long)(r.End - r.Start).TotalSeconds; }
             return true;
         };
         return f;
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, string l);
+    static void RoundFieldCue(TextBox b, string cue) { SendMessage(b.Handle, 0x1501, (IntPtr)1, cue); } // EM_SETCUEBANNER
+}
+
+// 右側灰色膠囊：Kind 0 文字選單、1 日期（點開月曆）、2 時間（點時或分，上下鍵、滾輪或直接打數字）
+class Chip : Control
+{
+    public int Kind; DateTime val; public DateTime Value { get { return val; } set { val = value; Invalidate(); } } public Color Dot = Color.Empty; public bool Menu; public int MaxW = 400;
+    public event EventHandler Changed;
+    int part = -1; string typed = ""; bool over;
+    public Chip() { DoubleBuffered = true; Cursor = Cursors.Hand; Font = Theme.UI(10.5f); SetStyle(ControlStyles.Selectable, true); TabStop = true; BackColor = Color.White; }
+    public override string Text { get { return Kind == 1 ? Value.ToString(Lang.T("yyyy年M月d日", "MMM d, yyyy"), Lang.Culture) : Kind == 2 ? Value.ToString("HH:mm") : base.Text; } set { base.Text = value; Invalidate(); } }
+    public void Fit()
+    {
+        float d = Pill.Dpi; int w = TextRenderer.MeasureText(Text, Font, new Size(9999, 99), TextFormatFlags.NoPadding).Width + (int)(24 * d);
+        if (Dot != Color.Empty) w += (int)(14 * d);
+        if (Menu) w += (int)(16 * d);
+        Width = Math.Min(w, (int)(MaxW * d)); Invalidate();
+    }
+    void Set(DateTime v) { Value = v; Invalidate(); if (Changed != null) Changed(this, EventArgs.Empty); }
+    void Step(int dir)
+    {
+        if (Kind == 1) Set(Value.AddDays(dir));
+        else if (Kind == 2) Set(part == 0 ? Value.AddHours(dir) : Value.Date.Add(new TimeSpan(Value.Hour, (Value.Minute + dir + 60) % 60, 0)));
+    }
+    protected override bool IsInputKey(Keys k) { return k == Keys.Up || k == Keys.Down || k == Keys.Left || k == Keys.Right || base.IsInputKey(k); }
+    protected override void OnGotFocus(EventArgs e) { if (Kind == 2 && part < 0) part = 0; typed = ""; Invalidate(); base.OnGotFocus(e); }
+    protected override void OnLostFocus(EventArgs e) { part = -1; typed = ""; Invalidate(); base.OnLostFocus(e); }
+    protected override void OnMouseEnter(EventArgs e) { over = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { over = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        Focus();
+        if (Kind == 2) { part = e.X < Width / 2 ? 0 : 1; typed = ""; Invalidate(); }
+        else if (Kind == 1) ShowCal();
+        base.OnMouseDown(e);
+    }
+    protected override void OnMouseWheel(MouseEventArgs e) { if (Kind == 2) part = e.X < Width / 2 ? 0 : 1; if (Kind != 0) Step(e.Delta > 0 ? 1 : -1); base.OnMouseWheel(e); }
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        if (Kind != 0 && (e.KeyCode == Keys.Up || e.KeyCode == Keys.Down)) { Step(e.KeyCode == Keys.Up ? 1 : -1); e.Handled = true; }
+        else if (Kind == 2 && (e.KeyCode == Keys.Left || e.KeyCode == Keys.Right)) { part = e.KeyCode == Keys.Left ? 0 : 1; typed = ""; Invalidate(); e.Handled = true; }
+        else if (Kind == 1 && (e.KeyCode == Keys.Space || e.KeyCode == Keys.F4)) { ShowCal(); e.Handled = true; }
+        else if (Kind == 0 && e.KeyCode == Keys.Space) { OnClick(EventArgs.Empty); e.Handled = true; }
+        base.OnKeyDown(e);
+    }
+    protected override void OnKeyPress(KeyPressEventArgs e)
+    {
+        if (Kind != 2 || !char.IsDigit(e.KeyChar)) return;
+        typed += e.KeyChar; int v = int.Parse(typed), max = part == 0 ? 23 : 59;
+        if (v > max) { typed = e.KeyChar.ToString(); v = int.Parse(typed); }
+        Set(Value.Date.Add(part == 0 ? new TimeSpan(v, Value.Minute, 0) : new TimeSpan(Value.Hour, v, 0)));
+        if (typed.Length == 2 || v * 10 > max) { typed = ""; if (part == 0) part = 1; Invalidate(); }
+        e.Handled = true;
+    }
+    void ShowCal()
+    {
+        var cal = new MonthCalendar { MaxSelectionCount = 1, SelectionStart = Value, ShowToday = false, ShowTodayCircle = false };
+        var dd = new ToolStripDropDown { Padding = Padding.Empty };
+        dd.Items.Add(new ToolStripControlHost(cal) { Margin = Padding.Empty, Padding = Padding.Empty });
+        cal.DateSelected += delegate { Set(cal.SelectionStart.Date); dd.Close(); };
+        dd.HandleCreated += delegate { Theme.Round(dd.Handle); };
+        dd.Closed += delegate { dd.BeginInvoke(new Action(dd.Dispose)); };
+        dd.Show(this, new Point(Width - dd.PreferredSize.Width, Height + 4));
+    }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.Clear(BackColor); g.SmoothingMode = SmoothingMode.AntiAlias; float d = Pill.Dpi;
+        var r = new RectangleF(0, 0, Width - 1, Height - 1);
+        Theme.Fill(g, r, 7 * d, over || (Focused && Kind != 2) ? Theme.Mix(Theme.Field, Color.Black, 0.05f) : Theme.Field);
+        var tf = TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+        if (Kind == 2)
+        {
+            string hh = Value.ToString("HH"), mm = Value.ToString("mm");
+            int wh = TextRenderer.MeasureText(hh, Font, new Size(999, 99), TextFormatFlags.NoPadding).Width, wc = TextRenderer.MeasureText(":", Font, new Size(999, 99), TextFormatFlags.NoPadding).Width;
+            int x = (int)(12 * d);
+            for (int i = 0; i < 2; i++)
+            {
+                string s = i == 0 ? hh : mm; var cell = new Rectangle(x, 0, wh, Height);
+                bool sel = Focused && part == i;
+                if (sel) Theme.Fill(g, new RectangleF(x - 3 * d, 5 * d, wh + 6 * d, Height - 10 * d), 4 * d, Theme.Accent);
+                TextRenderer.DrawText(g, s, Font, cell, sel ? Color.White : Theme.Text, tf);
+                x += wh; if (i == 0) { TextRenderer.DrawText(g, ":", Font, new Rectangle(x, 0, wc, Height), Theme.Text, tf); x += wc; }
+            }
+            return;
+        }
+        int left = (int)(12 * d);
+        if (Dot != Color.Empty) { using (var br = new SolidBrush(Dot)) g.FillEllipse(br, left, Height / 2f - 4 * d, 8 * d, 8 * d); left += (int)(14 * d); }
+        int right = Menu ? (int)(26 * d) : (int)(12 * d);
+        TextRenderer.DrawText(g, Text, Font, new Rectangle(left, 0, Width - left - right, Height), Theme.Text, tf);
+        if (Menu) // 上下兩個小箭頭：macOS 彈出式選單
+            using (var p = new Pen(Theme.Secondary, 1.5f * d)) { float cx = Width - 15 * d, cy = Height / 2f;
+                g.DrawLines(p, new[] { new PointF(cx - 3.5f * d, cy - 2 * d), new PointF(cx, cy - 5.5f * d), new PointF(cx + 3.5f * d, cy - 2 * d) });
+                g.DrawLines(p, new[] { new PointF(cx - 3.5f * d, cy + 2 * d), new PointF(cx, cy + 5.5f * d), new PointF(cx + 3.5f * d, cy + 2 * d) }); }
     }
 }
 
@@ -1147,6 +1302,7 @@ class RecordsForm : Form
         var r = new Rec { Start = end.AddHours(-1), End = end, Seconds = 3600 };
         if (!EditRec.Show(r, true, Names())) return;
         Recs.Add(r); save(); Reload();
+        Source.Report(r); if (Source.Enabled) System.Threading.ThreadPool.QueueUserWorkItem(delegate { Source.Flush(); }); // 補的記錄也送到任務來源
     }
     void Export()
     {
@@ -1792,6 +1948,7 @@ class App : ApplicationContext
         nf.StartPosition = FormStartPosition.Manual; nf.Location = new Point(-4000, -4000); nf.Show(); Application.DoEvents();
         File.WriteAllText(Path.Combine(dir, "sheet.txt"), nf.Size + " " + nf.ClientSize); nf.Close();
         Func<bool> cm; snap(EditRec.Build(demo[0], false, new List<string>(), out cm), "r_edit.png");
+        Source.Today = fs; snap(EditRec.Build(new Rec { Start = DateTime.Today.AddHours(22), End = DateTime.Today.AddHours(23), Seconds = 3600 }, true, new List<string>(), out cm), "r_add_src.png"); Source.Today = null;
         var rf = new RecordsForm(demo, delegate { }, delegate(string s) { }, delegate { return new Rec { Start = DateTime.Now.AddMinutes(-42), End = DateTime.Now, Seconds = 2520, Name = Lang.T("上色", "Coloring") }; });
         rf.Size = new Size((int)(520 * Pill.Dpi), (int)(640 * Pill.Dpi)); snap(rf, "r_records.png");
         rf.SetSelecting(true); int cnt = 0; foreach (var x in demo) if (cnt++ < 2) rf.List.Sel.Add(x); rf.SelectionChanged(); rf.List.Invalidate(); snap(rf, "r_records_sel.png");
