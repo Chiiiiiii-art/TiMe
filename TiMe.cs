@@ -1419,6 +1419,7 @@ class App : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(Lang.T("結束 TiMe", "Quit TiMe"), null, delegate { Quit(); });
         MenuLook.Style(menu);
+        menu.Opened += delegate { SetForegroundWindow(menu.Handle); }; // 膠囊不搶焦點；選單自己拿到焦點，點其他地方才會收起
         menu.Opening += delegate { miAuto.Checked = IsAutostart(); miToday.Text = Lang.T("今天  ", "Today  ") + Timer2.Hm(TodaySeconds()); };
 
         tray.ContextMenuStrip = menu; pill.ContextMenuStrip = menu;
@@ -1471,6 +1472,7 @@ class App : ApplicationContext
         tray.Text = t.Active ? ("TiMe " + Timer2.Hm(s) + (t.Paused ? Lang.T(" 已暫停", " paused") : "") + (t.Name != "" ? " - " + t.Name : "")) : "TiMe";
         if (++ticks % 5 == 0) pill.ReassertTopmost(); // 工作列等視窗可能搶走最上層
     }
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
     void ShowMenu()
     {
         var b = pill.Buttons[pill.Buttons.Count - 1].R;
