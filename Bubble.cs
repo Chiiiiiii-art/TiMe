@@ -18,7 +18,7 @@ class Bubble : Sheet
     {
         this.title = title; this.left = left; this.right = right;
         DoubleBuffered = true; Cursor = Cursors.Default;
-        hide.Tick += delegate { Close(); };
+        hide.Tick += delegate { hide.Stop(); Vanish(); };
         float d = Pill.Dpi; int P = (int)(14 * d), gap = (int)(8 * d), bh = (int)(30 * d), maxT = (int)(300 * d);
         int one = TextRenderer.MeasureText(title, tf).Width;
         var ts = one <= maxT ? new Size(one, TextRenderer.MeasureText("A", tf).Height) : new Size(maxT, TextRenderer.MeasureText("A\nA", tf).Height); // 標題最多兩行
@@ -49,8 +49,11 @@ class Bubble : Sheet
         Dismiss();
         var b = new Bubble(title, left, right); b.answer = answer;
         b.StartPosition = FormStartPosition.Manual; b.Location = b.Beside(anchor.PillBounds);
+        b.home = b.Location; b.dy = b.Top > anchor.PillBounds.Top ? -(int)(8 * Pill.Dpi) : (int)(8 * Pill.Dpi); // 從膠囊那一側冒出來
         cur = b; b.Show(); b.hide.Start();
     }
+    Point home; int dy;
+    protected override void Fade(float v) { base.Fade(v); if (home != Point.Empty) Location = new Point(home.X, home.Y + (int)Math.Round(dy * (1 - v))); }
     public static void Dismiss() { if (cur != null && !cur.IsDisposed) cur.Close(); cur = null; }
 
     // 膠囊下方（沒空間就上方），對齊膠囊不動的那一側：向左展開時靠右對齊
@@ -99,7 +102,7 @@ class Bubble : Sheet
     {
         int h = e.Button == MouseButtons.Left ? Hit(e.Location) : -1;
         if (h < 0) return;
-        var a = answer; answer = null; Close();
+        var a = answer; answer = null; Vanish();
         if (a != null) a(h == 1);
     }
     protected override void OnFormClosed(FormClosedEventArgs e) { hide.Stop(); hide.Dispose(); if (cur == this) cur = null; base.OnFormClosed(e); }

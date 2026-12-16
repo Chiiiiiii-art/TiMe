@@ -9,7 +9,7 @@ enum Act { Bubble, PillText, PillClear, StartFun, EndFun, ResumeWork, PauseWork,
 class NAction { public Act A; public string Id = ""; public string Arg = ""; public long Sec; public DateTime At; }
 class NudgeCfg
 {
-    public Dictionary<string, string> WorkApps = new Dictionary<string, string>(); // exe(小寫) -> 類別
+    public Dictionary<string, List<string>> WorkApps = new Dictionary<string, List<string>>(); // exe(小寫) -> 類別（可多個，第一個優先）
     public int IdleMin = 5; public bool SwitchAway = true;
     public List<string> FunSites = new List<string> { "Facebook" };
     public int FunMin = 5, FunPerDay = 0; // FunPerDay 0 = 關
@@ -120,8 +120,8 @@ class NudgeEngine
             appAcc[exe] = acc;
             if (!t.Active && !fun && acc >= 120 && !appAsked.Contains(exe))
             {
-                string cat = c.WorkApps[exe];
-                SrcTask bt = c.BestTask != null ? c.BestTask(cat) : null;
+                var cl = c.WorkApps[exe]; string cat = cl.Count > 0 ? cl[0] : ""; SrcTask bt = null;
+                if (c.BestTask != null) foreach (var k in cl) { bt = c.BestTask(k); if (bt != null) break; } // 依序找第一個有任務的類別
                 if (bt != null ? Bubble(s, "N1", bt.Title, 0, s.Now) : Bubble(s, "N1b", cat, 0, s.Now)) { appAsked.Add(exe); n1Arg = bt != null ? bt.Id : cat; }
             }
         }
@@ -144,8 +144,8 @@ class NudgeEngine
         else idling = false;
 
         // 切走：計時中，前景不在該類別程式、不是瀏覽器或檔案總管，連續 3 分鐘
-        bool off = c.SwitchAway && working && c.WorkApps != null && c.WorkApps.ContainsValue(t.Cat)
-            && !(c.WorkApps.ContainsKey(exe) && c.WorkApps[exe] == t.Cat) && !s.Browser && exe != "explorer.exe";
+        bool off = c.SwitchAway && working && c.WorkApps != null && c.WorkApps.Values.Any(l => l.Contains(t.Cat))
+            && !(c.WorkApps.ContainsKey(exe) && c.WorkApps[exe].Contains(t.Cat)) && !s.Browser && exe != "explorer.exe";
         if (!off) awayOn = false;
         else
         {
@@ -226,7 +226,7 @@ class NudgeEngine
     static int Count(List<NAction> l, Act a, string id) { return l.Count(x => x.A == a && (id == null || x.Id == id)); }
     static NudgeCfg Cfg()
     {
-        var c = new NudgeCfg(); c.WorkApps["photoshop.exe"] = "c1";
+        var c = new NudgeCfg(); c.WorkApps["photoshop.exe"] = new List<string> { "c1" };
         c.BestTask = delegate(string cat) { return cat == "c1" ? new SrcTask { Id = "t1", Title = "修圖", Cat = "c1" } : null; };
         return c;
     }
@@ -333,11 +333,16 @@ class NudgeEngine
         check(g.Count == 2 && g[0].A == Act.EndFun && g[0].Arg == "work" && g[1].A == Act.ResumeWork && g[1].Id == "", "nudge P4 its work resumes paused task");
 
         // N1：A 的氣泡未答時 B 也滿 2 分，答 A 仍開 A 的任務
-        var nc = Cfg(); nc.WorkApps["blender.exe"] = "c2";
+        var nc = Cfg(); nc.WorkApps["blender.exe"] = new List<string> { "c2" };
         nc.BestTask = delegate(string cat) { return new SrcTask { Id = cat == "c1" ? "tA" : "tB", Title = cat }; };
         r = new Rig(nc); r.S.Exe = "blender.exe"; r.Run(115); r.S.Exe = "photoshop.exe"; r.Run(120); r.S.Exe = "blender.exe"; r.Step(5);
         g = r.E.Answer("N1", true);
         check(g.Count == 1 && g[0].A == Act.ResumeWork && g[0].Arg == "tA", "nudge N1 answer keeps its own task");
+        // 多個類別：依序找第一個有任務的類別
+        var mc = Cfg(); mc.WorkApps["photoshop.exe"] = new List<string> { "c9", "c1" };
+        r = new Rig(mc); r.S.Exe = "photoshop.exe"; r.Run(125);
+        g = r.E.Answer("N1", true);
+        check(g.Count == 1 && g[0].A == Act.ResumeWork && g[0].Arg == "t1", "nudge N1 multi-category picks first with a task");
         // 醒來那拍不一次灌滿 N1 活動時間
         r = new Rig(Cfg()); r.S.Exe = "photoshop.exe"; r.Run(5);
         check(Count(r.Step(3600), Act.Bubble, null) == 0, "nudge N1 gap not counted");
