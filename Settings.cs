@@ -33,7 +33,7 @@ static class Settings
     public static Dictionary<string, string> WorkApps = new Dictionary<string, string>(); // exe(小寫) -> 類別
     public static bool WorkOn = true, SwitchAway = true, FunOn = true, Events;
     public static int IdleMin = 5, FunMin = 5, FunPerDay; // FunPerDay 0 = 關
-    public static List<string> FunSites = new List<string> { "Facebook" };
+    public static List<string> FunSites = new List<string> { "Facebook", "YouTube" };
     // 位置：向右展開存左緣，向左展開存右緣（展開時固定不動的那一側）
     public static int X, Y; public static bool HasPos;
 
@@ -49,7 +49,7 @@ static class Settings
         FontName = ""; Bold = true; ShowDot = true; TextMode = 0; Tint = Pill.GlassTint; Accent = 0; Zoom = 1f;
         Mirror = false; Seconds = 0; AlwaysOpen = false; DoubleClick = 0; Locked = false; OnTop = true;
         Language = 0; Notify = true; AutoUpdate = true;
-        WorkApps = new Dictionary<string, string>(); WorkOn = true; SwitchAway = true; FunOn = true; Events = false; IdleMin = 5; FunMin = 5; FunPerDay = 0; FunSites = new List<string> { "Facebook" };
+        WorkApps = new Dictionary<string, string>(); WorkOn = true; SwitchAway = true; FunOn = true; Events = false; IdleMin = 5; FunMin = 5; FunPerDay = 0; FunSites = new List<string> { "Facebook", "YouTube" };
         ApplyTheme(); ApplyLanguage();
     }
 
@@ -390,6 +390,7 @@ class SettingsForm : Form
 
     void Mark() { changed("nudge"); }
 
+    bool focusSite; // 加入網站後重建畫面，焦點留在輸入框，可以接著打下一個
     void BuildReminders()
     {
         var c = rc;
@@ -449,14 +450,23 @@ class SettingsForm : Form
         Row(c, Lang.T("娛樂網站", "Distracting Sites"), fn);
         if (Settings.FunOn)
         {
-            var sites = new RoundField { Width = 230, Height = 32, Font = Theme.UI(10f) };
-            sites.Box.Text = string.Join("; ", Settings.FunSites.ToArray());
-            sites.Box.TextChanged += delegate
+            // 一個網站一列：分頁標題含這個字就算
+            foreach (var site in Settings.FunSites.ToArray())
             {
-                var l = new List<string>(); foreach (var p in sites.Box.Text.Split(';')) if (p.Trim() != "") l.Add(p.Trim());
-                Settings.FunSites = l; Mark();
+                var rm = Theme.Btn(Lang.T("移除", "Remove"), 3); Theme.Fit(rm); var v = site;
+                rm.Click += delegate { Settings.FunSites.Remove(v); Mark(); BeginInvoke(new Action(BuildReminders)); };
+                Row(c, site, rm);
+            }
+            var add = new RoundField { Width = 180, Height = 32, Font = Theme.UI(10f), Placeholder = Lang.T("例如 YouTube", "e.g. YouTube") };
+            add.Box.KeyDown += delegate(object o, KeyEventArgs e)
+            {
+                if (e.KeyCode != Keys.Enter) return;
+                e.SuppressKeyPress = true; string v = add.Box.Text.Trim();
+                if (v != "" && !Settings.FunSites.Contains(v)) { Settings.FunSites.Add(v); Mark(); }
+                focusSite = true; BeginInvoke(new Action(BuildReminders));
             };
-            Row(c, Lang.T("網站", "Sites"), sites);
+            if (focusSite) { focusSite = false; BeginInvoke(new Action(delegate { add.Box.Focus(); })); }
+            Row(c, Lang.T("加入網站", "Add Site"), add);
             Row(c, Lang.T("每次", "Per Visit"), Mins(Settings.FunMin, Lang.T("分鐘", "min"), null, 1, 120, delegate(int v) { Settings.FunMin = v; Mark(); }));
             Row(c, Lang.T("每天", "Per Day"), Mins(Settings.FunPerDay, Lang.T("次", "times"), Lang.T("關", "Off"), 0, 50, delegate(int v) { Settings.FunPerDay = v; Mark(); }));
         }
@@ -503,9 +513,25 @@ class SettingsForm : Form
     // 下拉清單：每個字體用自己的樣子顯示，滑過就能比較
     void PickFont(RoundBtn b)
     {
-        var names = FontNames(); float d = Pill.Dpi;
+        var all = FontNames(); var names = new List<string>(all); float d = Pill.Dpi;
         var lb = new ListBox { DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = (int)(32 * d), BorderStyle = BorderStyle.None, Width = (int)(290 * d), Height = (int)(320 * d), BackColor = Color.White, IntegralHeight = false };
         foreach (var n in names) lb.Items.Add(n);
+        var qf = new RoundField { Placeholder = Lang.T("搜尋", "Search"), Font = Theme.UI(10.5f), Width = lb.Width - (int)(16 * d), Height = (int)(32 * d), BackColor = Color.White };
+        var q = qf.Box;
+        var dd = new ToolStripDropDown { Padding = Padding.Empty, AutoClose = true, DropShadowEnabled = true, BackColor = Color.White };
+        q.KeyDown += delegate(object s, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Down && lb.Items.Count > 0) { lb.SelectedIndex = Math.Min(lb.SelectedIndex + 1, lb.Items.Count - 1); e.Handled = true; }
+            else if (e.KeyCode == Keys.Up && lb.Items.Count > 0) { lb.SelectedIndex = Math.Max(lb.SelectedIndex - 1, 0); e.Handled = true; }
+            else if (e.KeyCode == Keys.Enter && lb.SelectedIndex >= 0) { Settings.FontName = names[lb.SelectedIndex]; b.Text = FontLabel(); b.Invalidate(); e.SuppressKeyPress = true; dd.Close(); changed("style"); }
+        };
+        q.TextChanged += delegate
+        {
+            string s = q.Text.Trim();
+            names.Clear(); foreach (var n in all) if (s == "" || n.IndexOf(s, StringComparison.OrdinalIgnoreCase) >= 0) names.Add(n);
+            lb.BeginUpdate(); lb.Items.Clear(); foreach (var n in names) lb.Items.Add(n); lb.EndUpdate();
+            if (names.Count > 0) lb.SelectedIndex = 0;
+        };
         lb.DrawItem += delegate(object s, DrawItemEventArgs e)
         {
             if (e.Index < 0) return;
@@ -517,8 +543,9 @@ class SettingsForm : Form
             string text = n == "" ? Lang.T("預設", "Default") : n;
             TextRenderer.DrawText(e.Graphics, text, f, new Rectangle(e.Bounds.X + (int)(12 * d), e.Bounds.Y, e.Bounds.Width - (int)(24 * d), e.Bounds.Height), sel ? Color.White : Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         };
-        var dd = new ToolStripDropDown { Padding = Padding.Empty, AutoClose = true, DropShadowEnabled = true, BackColor = Color.White };
+        dd.Items.Add(new ToolStripControlHost(qf) { Margin = new Padding((int)(8 * d), (int)(8 * d), (int)(8 * d), (int)(4 * d)), Padding = Padding.Empty, AutoSize = false, Size = qf.Size });
         dd.Items.Add(new ToolStripControlHost(lb) { Margin = Padding.Empty, Padding = Padding.Empty, AutoSize = false, Size = lb.Size });
+        dd.Opened += delegate { q.Focus(); };
         dd.HandleCreated += delegate { Theme.Round(dd.Handle); };
         int cur = names.IndexOf(Settings.FontName); lb.SelectedIndex = Math.Max(0, cur); lb.TopIndex = Math.Max(0, cur - 4);
         lb.MouseMove += delegate(object s, MouseEventArgs e) { int i = lb.IndexFromPoint(e.Location); if (i >= 0 && i != lb.SelectedIndex) lb.SelectedIndex = i; };

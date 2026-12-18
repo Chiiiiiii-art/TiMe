@@ -107,7 +107,8 @@ class NudgeEngine
             if (!n4Done && (s.Now - funStart).TotalSeconds >= c.FunMin * 60)
                 n4Done = Bubble(s, funPaused ? "N4" : "N4b", funSite + "|" + c.FunMin + "|" + (funPaused ? pausedTask : ""), 0, s.Now);
         }
-        else if (fun && (s.Now - funLast).TotalSeconds >= 60) EndFun(false, funLast); // 結束在最後一次看到網站的時間
+        // 瀏覽器還在前景但網站不見了（關分頁、換分頁）＝真的離開，10 秒就結束；切到別的程式可能只是一下，等 60 秒
+        else if (fun && (s.Now - funLast).TotalSeconds >= (s.Browser ? 10 : 60)) EndFun(false, funLast); // 結束在最後一次看到網站的時間
 
         // N1：工作程式前景、有在操作、未計時
         if (c.WorkApps != null && c.WorkApps.ContainsKey(exe))
@@ -286,10 +287,10 @@ class NudgeEngine
         g = r.Run(300);
         check(Count(g, Act.Bubble, "N4") == 1 && g.First(x => x.A == Act.Bubble).Arg == "Facebook|5|t1", "nudge N4 once");
         DateTime funLastT = r.S.Now; r.S.Title = "Inbox"; r.S.Exe = "chrome.exe";
-        g = r.Run(55);
-        check(g.Count == 0, "nudge fun leave 59 s");
+        g = r.Run(5);
+        check(g.Count == 0, "nudge fun leave 9 s");
         g = r.Step(5);
-        check(g.Count == 2 && g[0].A == Act.EndFun && g[1].A == Act.ResumeWork && g[0].At == funLastT, "nudge fun leave 60 s resumes, ends at last fun tick");
+        check(g.Count == 2 && g[0].A == Act.EndFun && g[1].A == Act.ResumeWork && g[0].At == funLastT, "nudge fun leave 10 s resumes, ends at last fun tick");
 
         // 娛樂：沒在計時
         r = new Rig(Cfg()); r.S.Browser = true; r.S.Title = "Facebook"; g = r.Run(60);

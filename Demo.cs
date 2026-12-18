@@ -88,14 +88,14 @@ static class Demo
                 new StringFormat { Alignment = right ? StringAlignment.Far : StringAlignment.Near });
     }
 
-    static byte[] Bytes(Bitmap b, PixelFormat pf)
+    public static byte[] Bytes(Bitmap b, PixelFormat pf)
     {
         var d = b.LockBits(new Rectangle(0, 0, b.Width, b.Height), ImageLockMode.ReadOnly, pf);
         var px = new byte[b.Width * b.Height * 4];
         for (int y = 0; y < b.Height; y++) Marshal.Copy(d.Scan0 + y * d.Stride, px, y * b.Width * 4, b.Width * 4);
         b.UnlockBits(d); return px;
     }
-    static Bitmap FromBytes(byte[] px, int w, int h)
+    public static Bitmap FromBytes(byte[] px, int w, int h)
     {
         var b = new Bitmap(w, h, PixelFormat.Format32bppRgb);
         var d = b.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);

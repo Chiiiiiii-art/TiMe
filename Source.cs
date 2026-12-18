@@ -83,9 +83,42 @@ static class Source
         try
         {
             string url = Url("today"); var d = Parse(Http("GET", url, null));
-            if (d != null && url == Url("today")) Today = d; // 期間網址或金鑰改了，舊回應不採用
+            if (d != null && url == Url("today")) { MergeLocal(d); Today = d; } // 期間網址或金鑰改了，舊回應不採用
         }
         catch { }
+    }
+
+    // 使用者自己在某個標籤下建立的任務：當天留在清單（Plan＝當天，隔天 Groups 就不列），不寫回來源，時間照常回報
+    static List<SrcTask> local;
+    static string LocalPath { get { return Path.Combine(Store.Dir, "local.tsv"); } }
+    static List<SrcTask> Local
+    {
+        get
+        {
+            if (local != null) return local;
+            local = new List<SrcTask>(); string td = DateTime.Today.ToString("yyyy-MM-dd");
+            try { foreach (var l in File.ReadAllLines(LocalPath, Encoding.UTF8)) { var p = l.Split('\t'); if (p.Length == 3 && p[0] == td) local.Add(new SrcTask { Plan = p[0], Cat = p[1], Title = p[2] }); } }
+            catch { } // 沒檔案就是沒有
+            return local;
+        }
+    }
+    static void MergeLocal(SrcDay d)
+    {
+        lock (gate) foreach (var k in Local) if (!d.Tasks.Exists(x => x.Cat == k.Cat && x.Title == k.Title)) d.Tasks.Add(k);
+    }
+    public static void AddLocal(string cat, string title)
+    {
+        if (cat == "" || title == "") return;
+        var k = new SrcTask { Plan = DateTime.Today.ToString("yyyy-MM-dd"), Cat = cat, Title = title };
+        lock (gate)
+        {
+            local = null; Local.RemoveAll(x => x.Plan != k.Plan); // 跨日：舊的丟掉
+            if (Local.Exists(x => x.Cat == cat && x.Title == title)) return;
+            Local.Add(k);
+            try { Directory.CreateDirectory(Store.Dir); File.WriteAllLines(LocalPath, Local.ConvertAll(x => x.Plan + "\t" + Rec.Clean(x.Cat) + "\t" + Rec.Clean(x.Title)), Encoding.UTF8); }
+            catch { } // 存不了只是重開後清單裡沒有，時間照常記錄
+        }
+        var d = Today; if (d != null) MergeLocal(d);
     }
 
     public static string Body(Rec r)
