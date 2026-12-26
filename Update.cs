@@ -42,7 +42,7 @@ static class Embedded
 
 static class Updater
 {
-    public const string Version = "1.4.0";
+    public const string Version = "1.4.1";
     const string Api = "https://api.github.com/repos/Chiiiiiii-art/TiMe/releases/latest";
 
     static readonly string Exe = Application.ExecutablePath, OldPath = Exe + ".old";

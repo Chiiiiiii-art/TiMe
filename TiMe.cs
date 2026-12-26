@@ -1052,7 +1052,7 @@ static class Ask
             {
                 // 沒打字時列今天與最近的任務，打字就搜尋全部；太長就捲動
                 list = new TaskList(Tasks, DateTime.Today) { Left = P, Top = y, Width = W - 2 * P, BackColor = f.BackColor };
-                list.Height = list.FitHeight(144, 210); list.Attach(box); f.Controls.Add(list); y += list.Height + 12;
+                list.Height = list.FitHeight(170, 250, (int)((W - 2 * P) * Pill.Dpi)); list.Attach(box); f.Controls.Add(list); y += list.Height + 12;
                 list.Pick += delegate(SrcTask k) { Picked = k; PickedCat = k.Cat; f.DialogResult = DialogResult.OK; };
                 // 重新整理：開啟時背景也會更新一次，拿到就直接換上
                 string idle = Lang.T("重新整理", "Refresh");
@@ -1119,10 +1119,15 @@ class TaskList : Panel
     public Predicate<SrcTask> Current;          // 有給時只在目前的任務前打勾，其他列不放圖示（null ＝「無」）
     public TaskList(SrcDay src, DateTime day) { this.src = src; this.day = day; AutoScroll = true; }
     // 未縮放的高度：剛好放得下就好；還有別的任務可搜尋時至少留 min 給結果
-    public int FitHeight(int min, int max)
+    // width 是實際像素：名稱會換行，列高跟著寬度變
+    public int FitHeight(int min, int max, int width)
     {
         int h = AllowNone ? 36 : 0, shown = 0;
-        foreach (var g in Ask.Groups(src, day, Ask.Recs)) { h += g.Value.Count == 0 ? 24 : (g.Key != "" ? 22 : 0) + 36 * g.Value.Count; shown += g.Value.Count; }
+        foreach (var g in Ask.Groups(src, day, Ask.Recs))
+        {
+            h += g.Value.Count == 0 ? 24 : g.Key != "" ? 22 : 0; shown += g.Value.Count;
+            foreach (var t in g.Value) h += (int)Math.Ceiling(TaskRow.Measure(t.Title, g.Key == "" ? Note(t) : "", width) / Pill.Dpi) + 2;
+        }
         return Math.Min(max, shown < src.Tasks.Count ? Math.Max(min, h) : h);
     }
     public void Attach(TextBox q)
@@ -1164,25 +1169,35 @@ class TaskList : Panel
             if (hit.Count > 50) hit.RemoveRange(50, hit.Count - 50); // shortcut: 最多畫 50 列，多打幾個字就會縮小；真的不夠時改自繪清單
             if (hit.Count > 0) groups.Add(new KeyValuePair<string, List<SrcTask>>("", hit));
         }
-        int y = 0; bool plain = q != "";
+        bool plain = q != "";
         Action<SrcTask, string, string> row = delegate(SrcTask t, string text, string note)
         {
-            var r = new TaskRow(text) { Task = t, Note = note, Icon = Current == null ? Ask.RowIcon : Current(t) ? "check" : "", Left = 0, Top = y, Height = px(34) };
+            var r = new TaskRow(text) { Task = t, Note = note, Icon = Current == null ? Ask.RowIcon : Current(t) ? "check" : "", Left = 0 };
             r.Click += delegate { Pick(t); };
-            rows.Add(r); Controls.Add(r); y += px(36);
+            rows.Add(r); Controls.Add(r);
         };
         if (AllowNone && q == "") row(null, Lang.T("無", "None"), "");
         foreach (var g in groups)
         {
-            if (g.Value.Count == 0) { Controls.Add(new Label { Text = g.Key, Font = Theme.UI(9f), ForeColor = Theme.Tertiary, BackColor = Color.Transparent, UseMnemonic = false, Left = 0, Top = y, Height = px(22) }); y += px(24); plain = true; continue; }
-            if (g.Key != "") { Controls.Add(new CatLabel(g.Key, Pill.CatColor(g.Key)) { Left = 0, Top = y, Height = px(20) }); y += px(22); }
-            // 沒有類別小標的列（最近、搜尋結果）在列尾寫類別與日期
+            if (g.Value.Count == 0) { Controls.Add(new Label { Text = g.Key, Font = Theme.UI(9f), ForeColor = Theme.Tertiary, BackColor = Color.Transparent, UseMnemonic = false, Left = 0, Height = px(22) }); plain = true; continue; }
+            if (g.Key != "") { Controls.Add(new CatLabel(g.Key, Pill.CatColor(g.Key)) { Left = 0, Height = px(20) }); }
+            // 沒有類別小標的列（最近、搜尋結果）在名稱下方寫類別與日期
             foreach (var t in g.Value) row(t, t.Title, plain && g.Key == "" ? Note(t) : "");
         }
         if (rows.Count == 0) Controls.Add(new Label { Text = q != "" ? Lang.T("沒有結果", "No Results") : Lang.T("今天沒有任務", "No Tasks Today"), Font = Theme.UI(10f), ForeColor = Theme.Secondary, BackColor = Color.Transparent, TextAlign = ContentAlignment.MiddleCenter, Height = Height });
-        int w = Width - (y > Height ? SystemInformation.VerticalScrollBarWidth + px(8) : 0); // 只有會捲動時才預留捲軸寬度
-        foreach (Control c in Controls) c.Width = w;
+        if (Place(Width) > Height) Place(Width - SystemInformation.VerticalScrollBarWidth - px(8)); // 只有會捲動時才預留捲軸寬度
         ResumeLayout(); if (q != "" && SelectFirst && rows.Count > 0) Select(0);
+    }
+    // 由上往下排；任務列的高度跟著寬度換行。回傳總高度
+    int Place(int w)
+    {
+        int y = 0;
+        foreach (Control c in Controls)
+        {
+            var r = c as TaskRow; int h = r != null ? TaskRow.Measure(r.Text, r.Note, w) : c.Height;
+            c.SetBounds(0, y, w, h); y += h + (int)(2 * Pill.Dpi);
+        }
+        return y;
     }
     string Note(SrcTask t)
     {
@@ -1206,9 +1221,15 @@ class CatLabel : Control
 }
 class TaskRow : Control
 {
-    bool over, sel; string text; public string Icon = "play", Note = ""; public SrcTask Task;
+    bool over, sel; public string Icon = "play", Note = ""; public SrcTask Task;
     public bool Sel { set { sel = value; Invalidate(); } } // 鍵盤選到的列
-    public TaskRow(string text) { this.text = text; AccessibleName = text; AccessibleRole = AccessibleRole.ListItem; Cursor = Cursors.Hand; DoubleBuffered = true; }
+    public TaskRow(string text) { Text = text; AccessibleName = text; AccessibleRole = AccessibleRole.ListItem; Cursor = Cursors.Hand; DoubleBuffered = true; }
+    // 名稱完整顯示，放不下就換行；類別與日期在下一行
+    const TextFormatFlags Wrap = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix;
+    static int TextW(int width) { return Math.Max(1, width - (int)(34 * Pill.Dpi) - (int)(8 * Pill.Dpi)); }
+    static int TitleH(string text, int width) { using (var f = Theme.UI(10.5f)) return TextRenderer.MeasureText(text == "" ? " " : text, f, new Size(TextW(width), int.MaxValue), Wrap).Height; }
+    static int NoteH(string note) { if (note == "") return 0; using (var f = Theme.UI(9f)) return TextRenderer.MeasureText(note, f).Height; }
+    public static int Measure(string text, string note, int width) { return Math.Max((int)(34 * Pill.Dpi), TitleH(text, width) + NoteH(note) + (int)(12 * Pill.Dpi)); }
     protected override void OnMouseEnter(EventArgs e) { over = true; Invalidate(); base.OnMouseEnter(e); }
     protected override void OnMouseLeave(EventArgs e) { over = false; Invalidate(); base.OnMouseLeave(e); }
     protected override void OnPaint(PaintEventArgs e)
@@ -1216,15 +1237,13 @@ class TaskRow : Control
         var g = e.Graphics; g.Clear(Parent != null ? Parent.BackColor : Theme.Bg); g.SmoothingMode = SmoothingMode.AntiAlias; float d = Pill.Dpi;
         // 無外框、淡色底、開頭一個強調色的 ▶：和白底外框的輸入框不一樣，看得出按下去就開始
         Theme.Fill(g, new RectangleF(0, 1, Width, Height - 2), 8 * d, sel ? Theme.Accent : Theme.Mix(Theme.Accent, Color.White, over ? 0.80f : 0.90f));
-        Pill.DrawIcon(g, Icon, 18 * d, Height / 2f, 11 * d, sel ? Color.White : Theme.Accent);
-        const TextFormatFlags TF = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
-        int right = Width - (int)(8 * d);
-        if (Note != "") using (var f = Theme.UI(9f))
+        int x = (int)(34 * d), w = TextW(Width), th = TitleH(Text, Width), nh = NoteH(Note), top = (Height - th - nh) / 2;
+        using (var f = Theme.UI(10.5f))
         {
-            int w = Math.Min(TextRenderer.MeasureText(Note, f).Width, Width * 2 / 5);
-            TextRenderer.DrawText(g, Note, f, new Rectangle(right - w, 0, w, Height), sel ? Color.White : Theme.Secondary, TF | TextFormatFlags.Right); right -= w + (int)(4 * d);
+            Pill.DrawIcon(g, Icon, 18 * d, top + TextRenderer.MeasureText("A", f).Height / 2f, 11 * d, sel ? Color.White : Theme.Accent); // 對齊名稱第一行
+            TextRenderer.DrawText(g, Text, f, new Rectangle(x, top, w, th), sel ? Color.White : Theme.Text, Wrap);
         }
-        using (var f = Theme.UI(10.5f)) TextRenderer.DrawText(g, text, f, new Rectangle((int)(34 * d), 0, right - (int)(34 * d), Height), sel ? Color.White : Theme.Text, TF | TextFormatFlags.Left);
+        if (Note != "") using (var f = Theme.UI(9f)) TextRenderer.DrawText(g, Note, f, new Rectangle(x, top + th, w, nh), sel ? Color.White : Theme.Secondary, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
     }
 }
 
@@ -1286,7 +1305,7 @@ static class EditRec
                 var qf = new RoundField { Placeholder = Lang.T("搜尋", "Search"), Font = Theme.UI(10.5f), Width = w, Height = (int)(32 * d), BackColor = Color.White };
                 var list = new TaskList(src ?? new SrcDay(), r.Start.Date) { AllowNone = true, SelectFirst = true, Width = w, BackColor = Color.White };
                 list.Current = t => t == null ? tid == "" : tid != "" && t.Id == tid && t.Step == tstep;
-                list.Height = (int)(list.FitHeight(180, 280) * d); list.Fill(""); list.Attach(qf.Box);
+                list.Height = (int)(list.FitHeight(180, 280, w) * d); list.Fill(""); list.Attach(qf.Box);
                 qf.Box.KeyDown += delegate(object o, KeyEventArgs k) { if (k.KeyCode == Keys.Enter) { k.SuppressKeyPress = true; list.PickSelected(); } };
                 list.Pick += delegate(SrcTask t)
                 {
@@ -2493,6 +2512,8 @@ class App : ApplicationContext
         var ms = new Sheet { Size = new Size((int)(316 * Pill.Dpi), (int)(296 * Pill.Dpi)), BackColor = Color.White };
         var ml = new TaskList(fs, DateTime.Today) { AllowNone = true, Current = x => x != null && x.Id == "3", Left = 8, Top = 8, Width = (int)(300 * Pill.Dpi), Height = (int)(280 * Pill.Dpi), BackColor = Color.White };
         ml.Fill(""); ms.Controls.Add(ml); snap(ms, "r_edit_menu.png");
+        for (int i = 0; i < 3; i++) fs.Tasks.Add(new SrcTask { Id = "p", Step = i, Title = "AI for Pets · " + new[] { Lang.T("MVP 開發", "Build the MVP"), Lang.T("整理同步來源選項（GitHub、Google Drive 等）", "List sync source options (GitHub, Google Drive, and more)"), Lang.T("錄 Demo", "Record the demo") }[i], Cat = Lang.T("設計", "Design"), Plan = DateTime.Today.AddDays(4).ToString("yyyy-MM-dd") });
+        typed("pets", "r_new_steps.png"); fs.Tasks.RemoveAll(x => x.Id == "p");
         typed(Lang.T("改", "re"), "r_new_search.png"); typed("zzz", "r_new_noresult.png");
         Ask.CancelText = Lang.T("略過", "Skip"); Ask.RowIcon = "check";
         snap(Ask.Build(Lang.T("這段時間要歸到哪裡？", "Assign Time"), Lang.T("名稱（選填）", "Name (optional)"), Lang.T("完成", "Done"), 1, "", out b), "r_assign.png");
@@ -2694,6 +2715,7 @@ class App : ApplicationContext
         check(gs.Count == 4 && gs[0].Id == "8" && gs[1].Id == "6", "ask search: every word, any case, today first");
         check(Ask.Search(gd, "zzz", gday, null).Count == 0 && Ask.Search(null, "a", gday, null).Count == 0 && Ask.Search(gd, "b", gday, null).Count == 2, "ask search: none, category");
         check(Ask.Groups(null, gday, null).Count == 0 && Ask.Groups(new SrcDay(), gday, null).Count == 0, "ask groups empty");
+        check(TaskRow.Measure(new string('長', 60), "", 300) > TaskRow.Measure("a", "", 300) && TaskRow.Measure("a", "n", 300) > TaskRow.Measure("a", "", 300), "task row grows instead of cutting the name");
         TextBox sb; Ask.Tasks = gd; Ask.Recs = null; Ask.Picked = null;
         using (var sf = Ask.Build("t", "", "ok", 1, "", out sb))
         {
