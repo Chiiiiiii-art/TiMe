@@ -1,5 +1,5 @@
 // 單一 exe：tiglass.dll 以資源嵌在 exe 裡，啟動時解到 %LOCALAPPDATA%\TiMe\glass\<hash>\ 再載入。
-// 自動更新：從 GitHub Releases 抓最新的 TiMe.exe，換掉自己，下次啟動生效。
+// 更新：從 GitHub Releases 抓最新的 TiMe.exe，換掉自己，重新啟動後生效。
 using System;
 using System.IO;
 using System.Net;
@@ -42,21 +42,31 @@ static class Embedded
 
 static class Updater
 {
-    public const string Version = "1.3.0";
+    public const string Version = "1.4.0";
     const string Api = "https://api.github.com/repos/Chiiiiiii-art/TiMe/releases/latest";
 
-    public static string OldPath { get { return Application.ExecutablePath + ".old"; } }
+    static readonly string Exe = Application.ExecutablePath, OldPath = Exe + ".old";
+    public static volatile string Ready; // 已換好、等重新啟動的版本
+    public static Action Restart;        // 由 App 設定
+    static readonly object gate = new object();
 
-    // 啟動後在背景檢查；有新版就下載並換掉 exe，回呼新版本號（在背景執行緒）
-    public static void CheckLater(Action<string> installed)
+    // 在背景檢查；有新版就下載並換掉 exe。回呼（已換好的新版本或 null, 有沒有檢查成功），在背景執行緒
+    public static void Check(Action<string, bool> done)
     {
-        try { if (File.Exists(OldPath)) File.Delete(OldPath); } catch { }
         new Thread(delegate()
         {
-            Thread.Sleep(15000); // 不跟開機搶資源
-            try { var v = Run(); if (v != null) installed(v); } catch { } // 沒網路、被限流：下次啟動再試
+            bool ok = true;
+            lock (gate)
+                if (Ready == null)
+                {
+                    CleanOld();
+                    try { Ready = Run(); } catch { ok = false; } // 沒網路、被限流：下次再試
+                }
+            done(Ready, ok);
         }) { IsBackground = true }.Start();
     }
+    // 上次更新留下的舊檔
+    public static void CleanOld() { try { if (File.Exists(OldPath)) File.Delete(OldPath); } catch { } }
 
     static string Run()
     {
@@ -71,7 +81,7 @@ static class Updater
             if ((string)a["name"] == "TiMe.exe") url = (string)a["browser_download_url"];
         if (url == null || !url.StartsWith("https://github.com/Chiiiiiii-art/TiMe/releases/download/")) return null;
 
-        string exe = Application.ExecutablePath, tmp = exe + ".new";
+        string exe = Exe, tmp = exe + ".new";
         using (var wc = Client()) wc.DownloadFile(url, tmp);
         if (new FileInfo(tmp).Length < 100000) { File.Delete(tmp); return null; } // 不是完整的 exe
         // 執行中的 exe 不能覆寫，但可以改名：舊的移開、新的放到原位

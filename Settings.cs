@@ -28,7 +28,8 @@ static class Settings
     public static bool Locked, OnTop = true;
     // 一般
     public static int Language;                    // 0 跟隨系統、1 English、2 繁體中文
-    public static bool Notify = true, AutoUpdate = true;
+    public static bool Notify = true;
+    public static int Update;                      // 自動更新：0 沒在計時時、1 下次開啟時、2 關閉
     // 提醒
     public static Dictionary<string, List<string>> WorkApps = new Dictionary<string, List<string>>(); // exe(小寫) -> 類別（可多個）
     public static bool WorkOn = true, SwitchAway = true, FunOn = true, Events;
@@ -48,7 +49,7 @@ static class Settings
     {
         FontName = ""; Bold = true; ShowDot = true; TextMode = 0; Tint = Pill.GlassTint; Accent = 0; Zoom = 1f;
         Mirror = false; Seconds = 0; AlwaysOpen = false; DoubleClick = 0; Locked = false; OnTop = true;
-        Language = 0; Notify = true; AutoUpdate = true;
+        Language = 0; Notify = true; Update = 0;
         WorkApps = new Dictionary<string, List<string>>(); WorkOn = true; SwitchAway = true; FunOn = true; Events = false; IdleMin = 5; FunMin = 5; FunPerDay = 0; FunSites = new List<string> { "Facebook", "YouTube" };
         ApplyTheme(); ApplyLanguage();
     }
@@ -88,7 +89,7 @@ static class Settings
             Action<string, string> w = delegate(string k, string v) { sb.Append(k).Append('=').Append(v.Replace("\r", "").Replace("\n", "")).Append('\n'); };
             w("font", FontName); w("bold", B(Bold)); w("dot", B(ShowDot)); w("text", TextMode.ToString()); w("tint", F(Tint)); w("accent", Accent.ToString()); w("zoom", F(Zoom));
             w("mirror", B(Mirror)); w("seconds", Seconds.ToString()); w("alwaysopen", B(AlwaysOpen)); w("dblclick", DoubleClick.ToString()); w("locked", B(Locked)); w("ontop", B(OnTop));
-            w("sourceurl", SourceUrl); w("sourcetoken", SourceToken); w("language", Language.ToString()); w("notify", B(Notify)); w("autoupdate", B(AutoUpdate));
+            w("sourceurl", SourceUrl); w("sourcetoken", SourceToken); w("language", Language.ToString()); w("notify", B(Notify)); w("update", Update.ToString());
             var wa = new List<string>(); foreach (var kv in WorkApps) foreach (var v in kv.Value) wa.Add(Esc(kv.Key) + "=" + Esc(v)); // 多個類別：同一個程式寫多筆
             var fs = new List<string>(); foreach (var f in FunSites) fs.Add(Esc(f));
             w("workon", B(WorkOn)); w("workapps", string.Join(";", wa.ToArray())); w("idlemin", IdleMin.ToString()); w("switchaway", B(SwitchAway));
@@ -124,7 +125,7 @@ static class Settings
             TextMode = Clamp(gi("text", 0), 0, 2); Tint = ClampF(gf("tint", Tint), 0f, 0.6f); Accent = Clamp(gi("accent", 0), 0, Accents.Length - 1); Zoom = ClampF(gf("zoom", 1f), 0.6f, 3f);
             Mirror = gb("mirror", false); Seconds = Clamp(gi("seconds", 0), 0, 2); AlwaysOpen = gb("alwaysopen", false); DoubleClick = Clamp(gi("dblclick", 0), 0, 2);
             Locked = gb("locked", false); OnTop = gb("ontop", true);
-            Language = Clamp(gi("language", 0), 0, 2); Notify = gb("notify", true); AutoUpdate = gb("autoupdate", true);
+            Language = Clamp(gi("language", 0), 0, 2); Notify = gb("notify", true); Update = Clamp(gi("update", gb("autoupdate", true) ? 0 : 2), 0, 2); // 舊版只有開關
             WorkOn = gb("workon", true); SwitchAway = gb("switchaway", true); FunOn = gb("funon", true); Events = gb("events", false);
             IdleMin = Clamp(gi("idlemin", 5), 1, 120); FunMin = Clamp(gi("funmin", 5), 1, 120); FunPerDay = Clamp(gi("funperday", 0), 0, 50);
             WorkApps = new Dictionary<string, List<string>>();
@@ -320,9 +321,23 @@ class SettingsForm : Form
         var nt = new Toggle { Checked = Settings.Notify };
         nt.Changed += delegate { Settings.Notify = nt.Checked; changed("misc"); };
         Row(c, Lang.T("通知氣泡", "Notifications"), nt);
-        var up = new Toggle { Checked = Settings.AutoUpdate };
-        up.Changed += delegate { Settings.AutoUpdate = up.Checked; changed("misc"); };
-        Row(c, Lang.T("自動更新", "Auto-Update"), up);
+        var up = new Seg(new[] { Lang.T("沒在計時時", "When Idle"), Lang.T("下次開啟時", "Next Launch"), Lang.T("關閉", "Off") }) { Index = Settings.Update, Width = 290, Height = 30 };
+        up.Changed += delegate { Settings.Update = up.Index; changed("misc"); };
+        Row(c, Lang.T("自動更新", "Updates"), up);
+        string upReady = Lang.T("重新啟動以更新", "Restart to Update"); bool checking = false;
+        var chk = Theme.Btn(Updater.Ready != null ? upReady : Lang.T("檢查更新", "Check for Updates"), 0); chk.Width = 160;
+        chk.Click += delegate
+        {
+            if (checking) return;
+            if (Updater.Ready != null) { if (Updater.Restart != null) Updater.Restart(); return; }
+            checking = true; chk.Text = Lang.T("正在檢查…", "Checking…");
+            Updater.Check(delegate(string v, bool ok)
+            {
+                try { chk.BeginInvoke(new Action(delegate { checking = false; chk.Text = v != null ? upReady : ok ? Lang.T("已是最新版本", "Up to Date") : Lang.T("無法檢查更新", "Couldn't Check"); })); }
+                catch { } // 設定視窗已關
+            });
+        };
+        Row(c, "TiMe " + Updater.Version, chk);
         var lg = new Toggle { Checked = getAuto() };
         lg.Changed += delegate { setAuto(lg.Checked); };
         Row(c, Lang.T("登入時開啟", "Open at Login"), lg);
@@ -332,8 +347,6 @@ class SettingsForm : Form
             if (Ask.Show(Lang.T("要還原預設值嗎？", "Restore defaults?"), Lang.T("所有設定會回到初始狀態，記錄不受影響。", "All settings return to their defaults. Your records aren't touched."), Lang.T("還原", "Restore"), 2, null) != null) changed("reset");
         };
         c.Parent.Controls.Add(rs);
-        var ver = new Label { Text = "TiMe " + Updater.Version, Font = Theme.UI(9f), ForeColor = Theme.Tertiary, BackColor = Color.Transparent, AutoSize = false, TextAlign = ContentAlignment.MiddleRight, Left = W - 18 - 140, Top = rs.Top, Width = 140, Height = rs.Height };
-        c.Parent.Controls.Add(ver);
 
         // ---- 提醒 ----
         var c0 = NewPage(); remPage = (Panel)c0.Parent; remPage.Controls.Remove(c0); c0.Dispose(); // 內容等第一次切到這頁才建（列舉視窗不在開設定時做）

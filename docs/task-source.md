@@ -1,6 +1,6 @@
 # Task source
 
-A task source is an HTTPS endpoint that gives TiMe today's tasks and receives the time you spend on them. Any service can be a source as long as it speaks the two requests below. In Settings > Task Source, enter the URL and, if your endpoint needs one, a token.
+A task source is an HTTPS endpoint that gives TiMe your tasks and receives the time you spend on them. Any service can be a source as long as it speaks the two requests below. In Settings > Task Source, enter the URL and, if your endpoint needs one, a token.
 
 ## Requests
 
@@ -8,7 +8,7 @@ TiMe appends `today` or `time` to the URL you enter, then `&t=<token>` when a to
 
 ### GET `today`
 
-Returns what is planned for today and tomorrow.
+Returns every unfinished task, plus today's and tomorrow's events. TiMe lists the tasks planned for today and up to three you timed in the past week. The rest appear when the user searches, so a task you leave out can't be found.
 
 ```json
 {
@@ -21,7 +21,7 @@ Returns what is planned for today and tomorrow.
 ```
 
 - `categories`: names TiMe offers when you group or assign work.
-- `tasks`: `id` is required. `step` is the sub-step number or `null`. `est` is minutes. `plan` is the planned date, `yyyy-MM-dd`.
+- `tasks`: `id` is required. `step` is the sub-step number or `null`. `est` is minutes. `plan` is the planned date, `yyyy-MM-dd`, or empty when there is none. Leave out finished tasks.
 - `events`: local start time and a title.
 
 Missing or malformed fields are ignored. If the response is not valid JSON, TiMe keeps what it had.

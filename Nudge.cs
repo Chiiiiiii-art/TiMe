@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 
 // 提醒引擎：純狀態機。Watch 每 5 秒給一張 Snapshot，Pill 執行回傳的動作
-class Snapshot { public DateTime Now; public string Exe = ""; public string Title = ""; public bool Browser; public int IdleSec; public bool Quiet; }
+class Snapshot { public DateTime Now; public string Exe = ""; public string Title = ""; public bool Browser; public int IdleSec; public bool Quiet, Media; public Func<string, bool> SiteOpen; } // Media：有影片在播；SiteOpen：還有沒有瀏覽器視窗停在這個網站（可能在背景）
 class TimerView { public bool Active, Paused; public string TaskId = "", Cat = "", Kind = "work"; }
 enum Act { Bubble, PillText, PillClear, StartFun, EndFun, ResumeWork, PauseWork, TrimIdle, StopAt }
 class NAction { public Act A; public string Id = ""; public string Arg = ""; public long Sec; public DateTime At; }
@@ -39,6 +39,10 @@ class NudgeEngine
     // 切走
     DateTime awayStart; bool awayOn, p2Done;
 
+    // 離開的提問（N2、N3）會留到使用者回答；安靜模式時先不顯示，結束後補
+    string awayArg = ""; bool awayHidden;
+    public static bool IsAway(string id) { return id == "N2" || id == "N3"; }
+
     public bool Hold; // 氣泡被游標壓著時由 Pill 設定
     public NudgeEngine(NudgeCfg c) { this.c = c; }
 
@@ -49,29 +53,50 @@ class NudgeEngine
 
     void Add(Act a, string id, string arg) { o.Add(new NAction { A = a, Id = id, Arg = arg }); }
 
-    // 送氣泡；安靜模式時直接套用「不理它」的結果。回傳 true＝已處理（送出或安靜跳過）
+    // 送氣泡；安靜模式時直接略過。回傳 true＝已處理（送出或安靜跳過）
     bool Bubble(Snapshot s, string id, string arg, long sec, DateTime at)
     {
         int p = Pri(id);
         if (pend != null && p <= pendPri) return false;
         pend = id; pendPri = p; pendAt = s.Now; pendSec = sec; pendTime = at;
-        if (s.Quiet) { Ignored(); return true; }
+        if (s.Quiet) { pend = null; return true; }
         Add(Act.Bubble, id, arg);
         return true;
     }
 
-    void Ignored()
+    void AskAway(Snapshot s, long sec, DateTime since)
     {
-        if (pend == "N3") o.Add(new NAction { A = Act.StopAt, Id = "N3", At = pendTime });
-        pend = null;
+        if (pend == "N3") return; // 還沒回答更早那次長時間離開
+        string id = sec >= 3600 ? "N3" : "N2";
+        if (pend == "N2" && id == "N2") sec += pendSec; // 又離開一次：一起問
+        pend = id; pendPri = Pri(id); pendAt = s.Now; pendSec = sec; pendTime = since;
+        awayArg = id == "N2" ? (sec / 60).ToString() : since.ToString(since.Date == s.Now.Date ? "HH:mm" : "yyyy-MM-dd HH:mm");
+        awayHidden = s.Quiet; if (!awayHidden) Add(Act.Bubble, id, awayArg);
     }
+    // 那段計時已經結束或重設：不用再問。回傳 true＝原本有在問
+    public bool DropAway() { if (!IsAway(pend)) return false; pend = null; return true; }
+    // 關機時該結束在哪一刻：人還沒回來就是離開的時間；長時間離開的提問還沒回答，就扣掉那一段（trim 秒）
+    public DateTime EndAt(DateTime now, out long trim)
+    {
+        trim = pend == "N3" ? pendSec : 0;
+        return idling ? idleSince : now;
+    }
+    // 長時間離開還沒回答：重開後要從離開的時間再問一次
+    public DateTime? Unanswered { get { return pend == "N3" ? pendTime : (DateTime?)null; } }
+    // 重開程式時計時還在跑：從上次存檔的時間接著看，中間隔太久就當成離開
+    public void Since(DateTime alive) { prev = alive; }
 
     public List<NAction> Tick(Snapshot s, TimerView t)
     {
         o = new List<NAction>();
         double dt = prev == default(DateTime) ? 0 : (s.Now - prev).TotalSeconds;
-        if (pend != null && Hold) pendAt = s.Now; // 游標在氣泡上：不計入不理它
-        if (pend != null && (s.Now - pendAt).TotalSeconds >= 8) Ignored();
+        if (IsAway(pend))
+        {
+            if (!t.Active) { Add(Act.PillClear, pend, ""); pend = null; }
+            else if (awayHidden && !s.Quiet) { awayHidden = false; Add(Act.Bubble, pend, awayArg); }
+        }
+        else if (pend != null && Hold) pendAt = s.Now; // 游標在氣泡上：不計入不理它
+        else if (pend != null && (s.Now - pendAt).TotalSeconds >= 8) pend = null;
         if (s.Now.Date != funDay) { funDay = s.Now.Date; funCount = 0; }
         string exe = (s.Exe ?? "").ToLowerInvariant();
         bool working = t.Active && !t.Paused && t.Kind == "work";
@@ -95,9 +120,16 @@ class NudgeEngine
             foreach (var f in c.FunSites) if (f != workSite && s.Title.IndexOf(f, StringComparison.OrdinalIgnoreCase) >= 0) { site = f; break; }
         if (site != null && (fun || !(t.Active && t.Paused && t.Kind == "work"))) // 手動暫停的工作不開娛樂段
         {
-            if (!fun)
+            bool moved = fun && site != funSite && s.Title.IndexOf(funSite, StringComparison.OrdinalIgnoreCase) < 0; // 換到另一個娛樂網站：前一段結束，另開一段
+            if (moved)
             {
-                fun = true; funSite = site; funStart = s.Now; n4Done = false; funPaused = false;
+                o.Add(new NAction { A = Act.EndFun, Arg = "", At = funLast });
+                if (funPaused) Add(Act.PauseWork, "", ""); // 結束娛樂段會把工作放回來，再收起來
+            }
+            if (!fun || moved)
+            {
+                if (!moved) funPaused = false;
+                fun = true; funSite = site; funStart = s.Now; n4Done = false;
                 if (working) { funPaused = true; pausedTask = t.TaskId; Add(Act.PauseWork, "", ""); }
                 Add(Act.StartFun, "", site);
                 funCount++;
@@ -107,8 +139,8 @@ class NudgeEngine
             if (!n4Done && (s.Now - funStart).TotalSeconds >= c.FunMin * 60)
                 n4Done = Bubble(s, funPaused ? "N4" : "N4b", funSite + "|" + c.FunMin + "|" + (funPaused ? pausedTask : ""), 0, s.Now);
         }
-        // 瀏覽器還在前景但網站不見了（關分頁、換分頁）＝真的離開，10 秒就結束；切到別的程式可能只是一下，等 60 秒
-        else if (fun && (s.Now - funLast).TotalSeconds >= (s.Browser ? 10 : 60)) EndFun(false, funLast); // 結束在最後一次看到網站的時間
+        // 網站不見了（關分頁、換分頁、關視窗）＝真的離開，10 秒就結束；切到別的程式、網站還開在背景，可能只是一下，等 60 秒
+        else if (fun && (s.Now - funLast).TotalSeconds >= (s.Browser || s.SiteOpen != null && !s.SiteOpen(funSite) ? 10 : 60)) EndFun(false, funLast); // 結束在最後一次看到網站的時間
 
         // N1：工作程式前景、有在操作、未計時
         if (c.WorkApps != null && c.WorkApps.ContainsKey(exe))
@@ -127,8 +159,8 @@ class NudgeEngine
             }
         }
 
-        // 閒置：娛樂中或前景是瀏覽器時不開始算（可能在看影片）；已在閒置（含睡眠間隔）則照常等回來
-        if (working && (idling || (!fun && !s.Browser)))
+        // 閒置：娛樂中或在瀏覽器看影片時不開始算；已在閒置（含睡眠間隔）則照常等回來
+        if (working && (idling || (!fun && !(s.Browser && s.Media))))
         {
             if (s.IdleSec >= c.IdleMin * 60)
             {
@@ -138,8 +170,7 @@ class NudgeEngine
             else if (idling)
             {
                 idling = false;
-                if (idleMax >= 3600) Bubble(s, "N3", idleSince.ToString("HH:mm"), idleMax, idleSince);
-                else Bubble(s, "N2", (idleMax / 60).ToString(), idleMax, idleSince);
+                AskAway(s, idleMax, idleSince);
             }
         }
         else idling = false;
@@ -267,17 +298,38 @@ class NudgeEngine
         DateTime since = r.S.Now.AddSeconds(-7200);
         r.S.IdleSec = 0; g = r.Step(5);
         check(Count(g, Act.Bubble, "N3") == 1 && g[0].Arg == since.ToString("HH:mm"), "nudge sleep N3");
-        g = r.Step(5);
-        check(Count(g, Act.StopAt, null) == 0, "nudge N3 waits 8 s");
-        g = r.Step(5);
-        check(Count(g, Act.StopAt, null) == 1 && g.First(x => x.A == Act.StopAt).At == since, "nudge N3 ignored stops at idle start");
+        check(r.Run(600).Count == 0, "nudge N3 stays until answered");
+        g = r.E.Answer("N3", true);
+        check(g.Count == 1 && g[0].A == Act.StopAt && g[0].At == since, "nudge N3 stops at idle start");
         check(Count(r.Run(60), Act.Bubble, null) == 0, "nudge idle resets after stop");
-        // 安靜時 N3 也照「不理它」處理
-        r = new Rig(Cfg()); r.T.Active = true; r.S.Quiet = true; r.S.IdleSec = 4000; r.Step(5); r.S.IdleSec = 0; g = r.Step(5);
-        check(Count(g, Act.Bubble, null) == 0 && Count(g, Act.StopAt, null) == 1, "nudge quiet N3 stops");
-        // 前景是瀏覽器時閒置不算
-        r = new Rig(Cfg()); r.T.Active = true; r.S.Browser = true; r.S.Title = "lecture"; r.S.IdleSec = 1200; r.Step(5); r.S.IdleSec = 0;
-        check(Count(r.Run(10), Act.Bubble, null) == 0, "nudge browser idle ignored");
+        // 安靜時先不問，結束後補問
+        r = new Rig(Cfg()); r.T.Active = true; r.S.Quiet = true; r.S.IdleSec = 4000; r.Step(5); r.S.IdleSec = 0;
+        check(r.Run(60).Count == 0, "nudge quiet away waits");
+        r.S.Quiet = false; check(Count(r.Run(30), Act.Bubble, "N3") == 1, "nudge away asked after quiet");
+        // 還沒回答又離開：合併；計時結束就收掉
+        r = new Rig(Cfg()); r.T.Active = true;
+        for (int i = 0; i < 2; i++) { r.S.IdleSec = 600; r.Step(5); r.S.IdleSec = 0; g = r.Step(5); }
+        check(g.Count == 1 && g[0].Arg == "20" && r.E.Answer("N2", false)[0].Sec == 1200, "nudge second away adds up");
+        r.S.IdleSec = 600; r.Step(5); r.S.IdleSec = 0; r.Step(5); r.T.Active = false; g = r.Step(5);
+        check(Count(g, Act.PillClear, "N2") == 1 && r.E.Answer("N2", false).Count == 0, "nudge away dropped when timer ends");
+        // 關機：離開中就結束在離開時；回來了但沒回答長時間離開，就扣掉那段
+        long tr; r = new Rig(Cfg()); r.T.Active = true; r.Run(5);
+        check(r.E.EndAt(r.S.Now, out tr) == r.S.Now && tr == 0, "shutdown ends now");
+        r.S.IdleSec = 4000; r.Step(5); since = r.S.Now.AddSeconds(-4000);
+        check(r.E.EndAt(r.S.Now, out tr) == since && tr == 0 && r.E.Unanswered == null, "shutdown while away ends at idle start");
+        r.S.IdleSec = 0; r.Step(5);
+        check(r.E.EndAt(r.S.Now, out tr) == r.S.Now && tr == 4000 && r.E.Unanswered == since, "shutdown with unanswered away trims it");
+        // 重開程式，計時還在跑
+        r = new Rig(Cfg()); r.T.Active = true; since = r.S.Now.AddDays(-8); r.E.Since(since); g = r.Step(0);
+        g.AddRange(r.Step(5));
+        check(Count(g, Act.Bubble, "N3") == 1 && g[0].Arg == since.ToString("yyyy-MM-dd HH:mm"), "nudge restart after 8 days asks");
+        r = new Rig(Cfg()); r.T.Active = true; r.E.Since(r.S.Now.AddSeconds(-60));
+        check(r.Run(60).Count == 0, "nudge quick restart does not ask");
+        // 在瀏覽器看影片不算離開；只是開著瀏覽器就算
+        r = new Rig(Cfg()); r.T.Active = true; r.S.Browser = r.S.Media = true; r.S.Title = "lecture"; r.S.IdleSec = 1200; r.Step(5); r.S.IdleSec = 0;
+        check(Count(r.Run(10), Act.Bubble, null) == 0, "nudge browser video not away");
+        r.S.Media = false; r.S.IdleSec = 1200; r.Step(5); r.S.IdleSec = 0;
+        check(Count(r.Run(10), Act.Bubble, "N2") == 1, "nudge browser idle asks");
 
         // 娛樂：計時中
         r = new Rig(Cfg()); r.T.Active = true; r.T.TaskId = "t1"; r.S.Exe = "chrome.exe"; r.S.Browser = true; r.S.Title = "公告 | Facebook";
@@ -292,6 +344,20 @@ class NudgeEngine
         g = r.Step(5);
         check(g.Count == 2 && g[0].A == Act.EndFun && g[1].A == Act.ResumeWork && g[0].At == funLastT, "nudge fun leave 10 s resumes, ends at last fun tick");
 
+        // 關掉瀏覽器視窗：10 秒結束；網站還開在背景：60 秒
+        foreach (bool open in new[] { false, true })
+        {
+            bool op = open; r = new Rig(Cfg()); r.S.Browser = true; r.S.Title = "Facebook"; r.S.SiteOpen = x => op; r.Step(5);
+            r.S.Browser = false; r.S.Exe = "explorer.exe"; r.S.Title = ""; r.Step(5); g = r.Step(5);
+            check(Count(g, Act.EndFun, null) == (op ? 0 : 1), "nudge fun window closed, site open=" + op);
+            r.Run(60); check(Count(r.Got, Act.EndFun, null) == 1, "nudge fun ends once, site open=" + op);
+        }
+        // 換到另一個娛樂網站：分成兩段，工作最後才繼續
+        var tc = Cfg(); tc.FunSites.Add("YouTube"); r = new Rig(tc); r.T.Active = true; r.S.Browser = true; r.S.Title = "Facebook"; r.Step(5); r.T.Kind = "fun";
+        r.S.Title = "YouTube"; g = r.Step(5);
+        check(string.Join(",", g.Select(x => x.A + x.Arg)) == "EndFun,PauseWork,StartFunYouTube" && r.Run(20).Count == 0, "nudge fun site switch");
+        r.S.Title = "docs"; g = r.Run(10); check(Count(g, Act.EndFun, null) == 1 && Count(g, Act.ResumeWork, null) == 1, "nudge fun switch then resume");
+
         // 娛樂：沒在計時
         r = new Rig(Cfg()); r.S.Browser = true; r.S.Title = "Facebook"; g = r.Run(60);
         r.S.Title = "x"; r.Run(60);
@@ -303,13 +369,10 @@ class NudgeEngine
         r.T.Active = false; g = r.Step(5);
         check(Count(g, Act.StartFun, null) == 1 && Count(g, Act.PillText, null) == 0, "nudge fun count not consumed while paused");
         // 氣泡被 hover 時不判定為不理它
-        r = new Rig(Cfg()); r.T.Active = true; r.S.IdleSec = 4000; r.Step(5); r.S.IdleSec = 0; r.Step(5);
-        r.E.Hold = true; r.Run(60);
-        check(Count(r.Got, Act.StopAt, null) == 0, "nudge hovered bubble not ignored");
-        r.E.Hold = false; r.Run(5);
-        check(Count(r.Got, Act.StopAt, null) == 0, "nudge hover leave restarts wait");
-        r.Run(5);
-        check(Count(r.Got, Act.StopAt, null) == 1, "nudge ignored after leave");
+        r = new Rig(Cfg()); r.S.Exe = "photoshop.exe"; r.Run(120); r.E.Hold = true; r.Run(60); r.E.Hold = false; r.Step(5);
+        check(r.E.Answer("N1", true).Count == 1, "nudge hovered bubble not ignored");
+        r = new Rig(Cfg()); r.S.Exe = "photoshop.exe"; r.Run(120); r.Run(10);
+        check(r.E.Answer("N1", true).Count == 0, "nudge ignored bubble expires");
 
         // 手動改動後不自動繼續
         r = new Rig(Cfg()); r.T.Active = true; r.S.Browser = true; r.S.Title = "Facebook"; r.Step(5);
@@ -351,7 +414,7 @@ class NudgeEngine
         r = new Rig(Cfg()); r.T.Active = true; r.S.Exe = "photoshop.exe"; r.Run(5); since = r.S.Now;
         g = r.Step(7200);
         check(Count(g, Act.Bubble, "N3") == 1 && g[0].Arg == since.ToString("HH:mm"), "nudge sleep gap idle 0 N3");
-        r.Run(10); check(Count(r.Got, Act.StopAt, null) == 1 && r.Got.First(x => x.A == Act.StopAt).At == since, "nudge sleep gap stops at last tick");
+        check(r.E.Answer("N3", true)[0].At == since, "nudge sleep gap stops at last tick");
         // 前景是瀏覽器時睡眠
         r = new Rig(Cfg()); r.T.Active = true; r.S.Exe = "chrome.exe"; r.S.Browser = true; r.S.Title = "docs"; r.Run(5);
         g = r.Step(1500);

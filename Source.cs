@@ -78,14 +78,19 @@ static class Source
     static object[] Arr(Dictionary<string, object> o, string k) { object v; return o.TryGetValue(k, out v) && v is object[] ? (object[])v : new object[0]; }
     static string Str(Dictionary<string, object> o, string k) { object v; return o.TryGetValue(k, out v) && v != null ? Convert.ToString(v, CultureInfo.InvariantCulture) : ""; }
 
-    public static void Refresh()
+    public static event Action Refreshed; // 拿到新資料後（在背景執行緒）
+    // 回傳有沒有拿到新資料
+    public static bool Refresh()
     {
+        bool got = false;
         try
         {
             string url = Url("today"); var d = Parse(Http("GET", url, null));
-            if (d != null && url == Url("today")) { MergeLocal(d); Today = d; } // 期間網址或金鑰改了，舊回應不採用
+            if (d != null && url == Url("today")) { MergeLocal(d); Today = d; got = true; } // 期間網址或金鑰改了，舊回應不採用
         }
         catch { }
+        var h = Refreshed; if (got && h != null) h();
+        return got;
     }
 
     // 使用者自己在某個標籤下建立的任務：當天留在清單（Plan＝當天，隔天 Groups 就不列），不寫回來源，時間照常回報
@@ -236,8 +241,8 @@ static class Source
             Settings.SourceUrl = ""; Source.Report(r1); check(File.ReadAllLines(pp).Length == 1, "report no-op when disabled");
             Settings.SourceUrl = "https://x.test/api?"; Http = oldHttp; Http = delegate(string m, string u, string b) { throw new Exception("x"); };
             File.Delete(pp);
-            Today = d; fail = true; Refresh(); check(Today == d, "refresh failure keeps Today");
-            fail = false; Http = delegate(string m, string u, string b) { return "{\"tasks\":[]}"; }; Refresh(); check(Today != d && Today.Tasks.Count == 0, "refresh success replaces");
+            Today = d; fail = true; check(!Refresh() && Today == d, "refresh failure keeps Today");
+            fail = false; Http = delegate(string m, string u, string b) { return "{\"tasks\":[]}"; }; check(Refresh() && Today != d && Today.Tasks.Count == 0, "refresh success replaces");
             Http = delegate(string m, string u, string b) { Settings.SourceUrl = "https://y.test/api?"; return "{\"tasks\":[{\"id\":\"z\"}]}"; };
             var before = Today; Refresh(); check(Today == before, "refresh drops stale response");
             Settings.SourceUrl = "https://x.test/api?";
